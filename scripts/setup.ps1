@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 # onecom-irodori 初心者向け自動セットアップスクリプト
 # - uv チェック・導入案内
 # - Aratako/Irodori-TTS-Server (Python 3.12 + CUDA 12.8 / CPU)
