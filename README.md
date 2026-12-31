@@ -17,7 +17,7 @@
 - **dGPU / iGPU / CPU を選択可能**：
   - **WSL 3 コンテナ（SAC完全対応・おすすめ）**：`wslc.exe` 経由で GPU パススルーまたは CPU 動作
   - **dGPU（専用GPU）**：`Irodori-TTS-Server`（PyTorch CUDA）＋ **`Aratako/Irodori-TTS-v5-Small-MF`** ＋ **`Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder`**（デフォルト `cpu` 実行で省VRAM＆高速デコード）
-  - **iGPU（内蔵GPU）**：`nyosegawa/speech.cpp`（Vulkan）で **ゲーム＋OBS用 dGPU の負荷・VRAM消費を 0%** にできます
+  - **iGPU（内蔵GPU）**：ゲーム＋OBS用の dGPU を使わずに合成します。SAC が ON の PC では WSL 3 の **Intel iGPU 版**（PyTorch XPU）、OFF の PC では `nyosegawa/speech.cpp`（Vulkan）で動作します。WSL 3 版は初回だけ GPU 向けコンパイルに数分かかります
   - **CPU のみ**：GPUを使わずに動作
 - **カンタン3通りの自分の声登録（GUI）**：
   1. 音声ファイルのドラッグ＆ドロップ（WAV / MP3 / FLAC / M4A 等）
@@ -55,7 +55,7 @@
 | --- | --- | --- |
 | **WSL 3 コンテナ** | `wslc.exe`（Linux コンテナ） | **Windows SAC が ON** で安全に動かしたい・Docker Desktop を使いたくない |
 | **dGPU（専用GPU）** | `Irodori-TTS-Server`（CUDA） | 1秒以内の最速・最高品質重視（Fast-DecoderはCPU実行で省VRAM） |
-| **iGPU（内蔵GPU）** | `speech.cpp`（Vulkan） | **重いゲーム＋OBS配信中**に dGPU の負荷・VRAM消費を 0% にしたい |
+| **iGPU（内蔵GPU）** | SAC ON：WSL 3 の Intel iGPU 版 / SAC OFF：`speech.cpp`（Vulkan） | **重いゲーム＋OBS配信中**に dGPU を使いたくない |
 | **CPU のみ** | `speech.cpp` / `Irodori-TTS-Server` | GPUが無い環境・完全にGPUを空けたい環境 |
 
 ---

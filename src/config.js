@@ -262,6 +262,15 @@ function normalizeConfig(raw) {
 /**
  * 設定の永続化マネージャ（わんコメ store / スタンドアロン state.json 両対応）
  */
+/**
+ * 使用する WSL 3 イメージ名。iGPU（Intel XPU）版は PyTorch が別物なので ':igpu' タグに分ける
+ */
+function resolveWsl3Image(server = {}) {
+  const image = server.wsl3Image || 'onecom-irodori:latest';
+  if (server.computeDevice !== 'igpu' || !['auto', 'wsl3', undefined].includes(server.backend)) return image;
+  return `${image.replace(/:[^:/]*$/, '')}:igpu`;
+}
+
 class ConfigManager {
   constructor({ pluginDir, store = null, initialData = null }) {
     this.pluginDir = pluginDir;
@@ -340,5 +349,6 @@ module.exports = {
   normalizeConfig,
   requiresServerRestart,
   isFixedStepModel,
+  resolveWsl3Image,
   ConfigManager,
 };

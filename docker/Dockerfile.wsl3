@@ -32,9 +32,11 @@ RUN uv sync --python 3.12 --extra ${IRODORI_TTS_BACKEND} \
         "irodori-tts @ git+https://github.com/Aratako/Irodori-TTS.git@${IRODORI_TTS_COMMIT}"
 
 # YouTube 音声抽出・BGM除去環境（CPU版でGPU/VRAMを消費しない）
+# diffq は非商用ライセンス (CC BY-NC 4.0) のため除外する。使用する MDX モデルには不要
 RUN uv venv --python 3.12 /opt/extractor-venv \
-    && uv pip install --python /opt/extractor-venv/bin/python yt-dlp "audio-separator[cpu]"
-
+    && echo "diffq ; python_version < '3'" > /opt/extractor-overrides.txt \
+    && uv pip install --python /opt/extractor-venv/bin/python --override /opt/extractor-overrides.txt \
+        yt-dlp "audio-separator[cpu]"
 COPY scripts/yt_voice_extract.py /app/yt_voice_extract.py
 
 RUN mkdir -p /app/voices /root/.cache/huggingface

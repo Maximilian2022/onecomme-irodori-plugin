@@ -402,6 +402,20 @@ try {
     assert.ok(planAuto.args.some((a) => a.endsWith(':8088')));
     assert.ok(planAuto.args.some((a) => a.includes('IRODORI_CODEC_DEVICE=cpu')));
 
+    // iGPU: SAC有効なら専用イメージ + XPU。未構築でも speech.exe ではなく WSL 3 のセットアップへ案内する
+    const igpuHw = { ...hw, igpus: [{ name: 'Intel(R) Graphics' }] };
+    const igpuCfg = cm.update({ server: { backend: 'auto', computeDevice: 'igpu' } }).config;
+    const planIgpu = sm.resolveExecutionPlan(igpuCfg, igpuHw, { installed: true, speechCppInstalled: true }, sacOnReady);
+    assert.equal(planIgpu.activeBackend, 'wsl3');
+    assert.equal(planIgpu.effectiveDevice, 'igpu');
+    assert.equal(planIgpu.args.at(-1), 'onecom-irodori:igpu');
+    assert.ok(planIgpu.args.includes('IRODORI_MODEL_DEVICE=xpu') && planIgpu.args.includes('IRODORI_CODEC_DEVICE=xpu'));
+    const planIgpuUnbuilt = sm.resolveExecutionPlan(igpuCfg, igpuHw, { installed: true, speechCppInstalled: true },
+      { ...sacOnReady, wsl3: { ...sacOnReady.wsl3, imageBuilt: false } });
+    assert.equal(planIgpuUnbuilt.activeBackend, 'wsl3');
+    assert.equal(planIgpuUnbuilt.command, null);
+    cm.update({ server: { computeDevice: 'auto' } });
+
     const yt = new YoutubeExtractor({ pluginDir: path.join(tmpDir, 'wsl3-sm'), configManager: cm, logger });
     const ytCmd = yt.buildExtractCommand({
       url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
@@ -413,7 +427,9 @@ try {
       sacInfo: sacOnReady,
     });
     assert.equal(ytCmd.mode, 'wsl3');
-    assert.ok(ytCmd.args.includes('/opt/extractor-venv/bin/python'));
+    // イメージの ENTRYPOINT はサーバー起動なので、抽出では差し替える
+    assert.equal(ytCmd.args[ytCmd.args.indexOf('--entrypoint') + 1], '/opt/extractor-venv/bin/python');
+    assert.ok(ytCmd.args.indexOf('--entrypoint') < ytCmd.args.indexOf('onecom-irodori:latest'));
     assert.ok(ytCmd.args.includes('/app/voices/my_voice.wav'));
   });
 

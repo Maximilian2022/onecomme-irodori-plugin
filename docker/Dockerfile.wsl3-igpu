@@ -1,0 +1,36 @@
+# onecom-irodori WSL 3 (wslc.exe) コンテナイメージ：Intel iGPU 版 (PyTorch XPU)
+# SAC を切らず、ゲーム用 dGPU も使わずに Irodori-TTS-Server を内蔵GPUで実行する
+FROM ubuntu:26.04
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 UV_LINK_MODE=copy
+RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates ffmpeg libsndfile1 pipx libze1 libze-intel-gpu1 intel-opencl-icd && rm -rf /var/lib/apt/lists/*
+RUN pipx install uv
+ENV PATH=/root/.local/bin:$PATH
+RUN git clone https://github.com/Aratako/Irodori-TTS-Server.git /app/server && git -C /app/server checkout 4784b74
+RUN uv venv --python 3.12 /app/venv && uv pip install --python /app/venv/bin/python --index-url https://download.pytorch.org/whl/xpu torch==2.10.0 torchaudio==2.10.0
+RUN uv pip install --python /app/venv/bin/python /app/server --extra-index-url https://download.pytorch.org/whl/xpu --index-strategy unsafe-best-match && /app/venv/bin/python -c "import torch;print(torch.__version__)"
+
+# torch 2.10 に対応する torchcodec と、Fast Decoder を読み込める irodori-tts に揃える
+# (IRODORI_TTS_COMMIT は Dockerfile.wsl3 / scripts/setup.ps1 と同じ値にすること)
+ARG IRODORI_TTS_COMMIT=9e0141e005de46ca8142876872a5cf7fa39fab81
+RUN uv pip install --python /app/venv/bin/python --index-url https://pypi.org/simple torchcodec==0.10.0 \
+    && uv pip install --python /app/venv/bin/python --no-deps --reinstall-package irodori-tts \
+        "irodori-tts @ git+https://github.com/Aratako/Irodori-TTS.git@${IRODORI_TTS_COMMIT}"
+
+# YouTube 音声抽出・BGM除去環境（CPU版）
+# diffq は非商用ライセンス (CC BY-NC 4.0) のため除外する。使用する MDX モデルには不要
+RUN uv venv --python 3.12 /opt/extractor-venv \
+    && echo "diffq ; python_version < '3'" > /opt/extractor-overrides.txt \
+    && uv pip install --python /opt/extractor-venv/bin/python --override /opt/extractor-overrides.txt \
+        yt-dlp "audio-separator[cpu]"
+COPY scripts/yt_voice_extract.py /app/yt_voice_extract.py
+
+# WSL の /dev/dxg では、約31MBを超える確保が複数に分割されると Intel ドライバーが異常終了する。
+# 分割サイズを広げて回避する。GPUカーネルのコンパイル結果はモデルと同じボリュームに保存する。
+ENV LD_LIBRARY_PATH=/usr/lib/wsl/lib \
+    NEOReadDebugKeys=1 ForceWddmHugeChunkSizeMB=4000 \
+    NEO_CACHE_PERSISTENT=1 NEO_CACHE_DIR=/root/.cache/huggingface/neo-cache NEO_CACHE_MAX_SIZE=4294967296
+WORKDIR /app/server
+RUN mkdir -p /app/voices /root/.cache/huggingface
+EXPOSE 8088
+ENTRYPOINT ["/bin/sh", "-c", "mkdir -p \"$NEO_CACHE_DIR\"; exec /app/venv/bin/python -m irodori_openai_tts \"$@\"", "irodori"]
+CMD ["--host", "0.0.0.0", "--port", "8088"]

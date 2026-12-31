@@ -317,6 +317,7 @@
             <select id="wsl3-build-backend" style="max-width:220px;">
               <option value="auto">自動（NVIDIA GPUがあればCUDA）</option>
               <option value="cu128">CUDA GPU 版 (cu128)</option>
+              <option value="igpu">Intel iGPU 版（ゲーム用GPUを使わない）</option>
               <option value="cpu">CPU のみ版</option>
             </select>
             <button class="btn btn-primary" id="btn-wsl3-setup">🚀 WSL 3 環境を自動セットアップ（SAC安全）</button>
@@ -360,7 +361,7 @@
           </div>
           <div class="preset-buttons">
             <button class="btn btn-primary" id="preset-wsl3">🛡️ SAC完全対応・WSL 3 モード（推奨）</button>
-            <button class="btn" id="preset-igpu">🎮 ゲーム優先（iGPU Vulkan・dGPU負荷0%）</button>
+            <button class="btn" id="preset-igpu">🎮 ゲーム優先（iGPU・ゲーム用GPUを使わない）</button>
             <button class="btn" id="preset-dgpu">⚡ 最速1秒以内（dGPU + Fast-Decoder CPU）</button>
             <button class="btn" id="preset-cpu">💻 CPU のみ（省電力）</button>
           </div>
@@ -390,7 +391,7 @@
               <input type="radio" name="computeDevice" value="igpu" />
               <div>
                 <strong>iGPU（内蔵GPU・ゲーム負荷ゼロ）</strong>
-                <p class="muted small" id="desc-igpu">speech.cpp (Vulkan) で内蔵GPUを使用。ゲーム用dGPUのVRAM消費を0にします。</p>
+                <p class="muted small" id="desc-igpu">内蔵GPUで合成し、ゲーム用dGPUを使いません。SAC有効時は WSL 3（Intel iGPU 版）、無効時は speech.cpp (Vulkan) で動作します。</p>
               </div>
             </label>
             <label class="radio-card">

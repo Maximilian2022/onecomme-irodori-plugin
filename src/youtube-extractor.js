@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { resolveWsl3Image } = require('./config');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { sanitizeVoiceId, parseTimeToSeconds, ensureDir } = require('./utils');
@@ -57,12 +58,12 @@ class YoutubeExtractor {
 
     if (useWsl3) {
       const wslcExe = sac?.wsl3?.wslcPath || resolveWslcPath();
-      const imageName = s.wsl3Image || 'onecom-irodori:latest';
+      const imageName = resolveWsl3Image(s);
       const args = [
         'run', '--rm',
         '-v', `${this.voicesDir}:/app/voices`,
+        '--entrypoint', '/opt/extractor-venv/bin/python',
         imageName,
-        '/opt/extractor-venv/bin/python',
         '/app/yt_voice_extract.py',
         '--url', url,
         '--output', `/app/voices/${safeVoiceId}.wav`,

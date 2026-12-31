@@ -7,7 +7,7 @@ const { EventEmitter } = require('events');
 const { ensureDir, safeUnlink } = require('./utils');
 const { selectVulkanDevice } = require('./hardware-detector');
 const { detectSacBlockError, detectSacExitCode, resolveWslcPath } = require('./sac-detector');
-const { isFixedStepModel } = require('./config');
+const { isFixedStepModel, resolveWsl3Image } = require('./config');
 
 // ログが途絶えてから起動失敗とみなすまでの時間（モデル取得中は長めに待つ）
 const BOOT_IDLE_LIMIT_MS = 5 * 60 * 1000;
@@ -193,13 +193,17 @@ class ServerManager extends EventEmitter {
   buildWsl3RunArgs(cfg = this.configManager.get(), hw = null, useGpu = true) {
     const s = cfg.server || {};
     const containerName = s.wsl3ContainerName || 'onecom-irodori-tts';
-    const imageName = s.wsl3Image || 'onecom-irodori:latest';
+    const imageName = resolveWsl3Image(s);
+    const useIgpu = useGpu && s.computeDevice === 'igpu';
     const hfVolume = s.wsl3HfVolume || 'onecom-irodori-hf';
     const host = cfg.ttsHost || '127.0.0.1';
     const port = cfg.ttsPort || 18088;
 
-    const codecDevice = ['auto', 'cuda', 'cpu'].includes(s.codecDevice) ? s.codecDevice : 'cpu';
-    const modelDevice = useGpu ? (s.modelDevice === 'cpu' ? 'cpu' : 'auto') : 'cpu';
+    // iGPU ではデコーダーと電子透かしも iGPU に置くのが最速（CPU併用より0.1〜0.7秒短い）
+    const codecDevice = useIgpu
+      ? 'xpu'
+      : (['auto', 'cuda', 'cpu'].includes(s.codecDevice) ? s.codecDevice : 'cpu');
+    const modelDevice = useIgpu ? 'xpu' : (useGpu ? (s.modelDevice === 'cpu' ? 'cpu' : 'auto') : 'cpu');
     const codecPrecision = codecDevice === 'cpu' ? 'fp32' : (s.codecPrecision || 'fp32');
     const modelPrecision = modelDevice === 'cpu' ? 'fp32' : (s.modelPrecision || 'bf16');
 
@@ -312,9 +316,9 @@ class ServerManager extends EventEmitter {
     // WSL 3 コンテナモード判定（明示指定、または SAC ON + イメージ構築済みで自動優先）
     const autoPreferWsl3 =
       requestedBackend === 'auto' &&
-      requestedDevice !== 'igpu' &&
       sacInfo.sac?.state === 'on' &&
-      sacInfo.wsl3?.imageBuilt;
+      // SAC 有効時は未署名の speech.exe が必ず止められるため、iGPU は未構築でも WSL 3 へ案内する
+      (sacInfo.wsl3?.imageBuilt || requestedDevice === 'igpu');
 
     if (requestedBackend === 'wsl3' || autoPreferWsl3) {
       const wslcPath = sacInfo.wsl3?.wslcPath || resolveWslcPath();
@@ -323,8 +327,9 @@ class ServerManager extends EventEmitter {
           ? true
           : s.wsl3UseGpu === 'never' || requestedDevice === 'cpu'
             ? false
-            : hasDgpu;
-      const effectiveDevice = useGpu ? 'dgpu' : 'cpu';
+            : (requestedDevice === 'igpu' ? hasIgpu : hasDgpu);
+      const effectiveDevice = useGpu ? (requestedDevice === 'igpu' ? 'igpu' : 'dgpu') : 'cpu';
+      const gpuLabel = effectiveDevice === 'igpu' ? 'Intel iGPU' : 'NVIDIA GPU';
 
       if (!wslcPath || !sacInfo.wsl3?.imageBuilt) {
         return {
@@ -348,8 +353,8 @@ class ServerManager extends EventEmitter {
         fallbackUsed: false,
         containerName: s.wsl3ContainerName || 'onecom-irodori-tts',
         deviceReason: autoPreferWsl3
-          ? `Windows SAC が有効なため、WSL 3 コンテナ (${useGpu ? 'GPU' : 'CPU'}) を自動選択しました。`
-          : `WSL 3 コンテナ (wslc.exe / ${useGpu ? 'NVIDIA GPUパススルー' : 'CPU'}・SAC完全対応) で起動します。`,
+          ? `Windows SAC が有効なため、WSL 3 コンテナ (${useGpu ? gpuLabel : 'CPU'}) を自動選択しました。`
+          : `WSL 3 コンテナ (wslc.exe / ${useGpu ? gpuLabel : 'CPU'}・SAC完全対応) で起動します。`,
         command: wslcPath,
         args: this.buildWsl3RunArgs(cfg, hardware, useGpu),
         cwd: this.pluginDir,
@@ -605,13 +610,15 @@ class ServerManager extends EventEmitter {
     this.lastLogLine = '初回1秒以内レスポンス用のウォームアップ推論を実行中...';
     this.emit('status', this.getStatus());
 
+    // iGPU の初回だけは GPU カーネルのコンパイルに数分かかる（結果は保存され、次回以降は不要）
+    const warmupTimeoutMs = this.activeBackend === 'wsl3' && this.effectiveDevice === 'igpu' ? 15 * 60000 : 120000;
     const t0 = Date.now();
     try {
       this.logger.info('初回レスポンス高速化のためウォームアップ推論を実行中...');
       await this.ttsClient.synthesize(
         'あ',
         cfg,
-        { skipPreprocess: true, timeoutMs: 120000 },
+        { skipPreprocess: true, timeoutMs: warmupTimeoutMs },
         this.activeBackend,
         this.getBaseUrl(cfg)
       );
@@ -684,7 +691,7 @@ class ServerManager extends EventEmitter {
         ? this.hardwareDetector.detectHardware({ speechExePath: this.getSpeechExePath(cfg) })
         : Promise.resolve(null),
       this.sacDetector
-        ? this.sacDetector.detect({ imageName: cfg.server?.wsl3Image || 'onecom-irodori:latest' })
+        ? this.sacDetector.detect({ imageName: resolveWsl3Image(cfg.server) })
         : Promise.resolve(null),
     ]);
 

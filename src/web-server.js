@@ -4,7 +4,7 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { URL } = require('url');
-const { STYLE_PRESETS, MODEL_PRESETS, SPEECH_MODEL_PRESETS } = require('./config');
+const { STYLE_PRESETS, MODEL_PRESETS, SPEECH_MODEL_PRESETS, resolveWsl3Image } = require('./config');
 const { sanitizeVoiceId } = require('./utils');
 
 const MAX_JSON_BODY = 20 * 1024 * 1024;
@@ -254,7 +254,7 @@ class WebServer {
       }
       const cfg = this.configManager.get();
       const info = await this.sacDetector.detect({
-        imageName: cfg.server?.wsl3Image || 'onecom-irodori:latest',
+        imageName: resolveWsl3Image(cfg.server),
         force,
       });
       return this._sendJson(res, 200, info);
@@ -299,7 +299,7 @@ class WebServer {
         ? (this.hardwareDetector.getCached() || await this.hardwareDetector.detectHardware({ speechExePath: this.serverManager.getSpeechExePath() }))
         : null;
       const sac = this.sacDetector
-        ? (this.sacDetector.getCached() || await this.sacDetector.detect({ imageName: cfg.server?.wsl3Image || 'onecom-irodori:latest' }))
+        ? (this.sacDetector.getCached() || await this.sacDetector.detect({ imageName: resolveWsl3Image(cfg.server) }))
         : null;
       return this._sendJson(res, 200, {
         server: this.serverManager.getStatus(),

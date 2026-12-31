@@ -274,7 +274,7 @@ function renderHardware(hw) {
   }
   if (hw.igpus && hw.igpus.length > 0) {
     for (const g of hw.igpus) {
-      cards.push(`<div class="hw-item hw-ok"><strong>iGPU（内蔵GPU）</strong>${escapeHtml(g.name)}<br><span class="muted">speech.cpp Vulkan 対応</span></div>`);
+      cards.push(`<div class="hw-item hw-ok"><strong>iGPU（内蔵GPU）</strong>${escapeHtml(g.name)}<br><span class="muted">WSL 3（Intel）/ speech.cpp Vulkan 対応</span></div>`);
     }
   } else {
     cards.push('<div class="hw-item"><strong>iGPU（内蔵GPU）</strong><span class="muted">未検出</span></div>');
@@ -285,7 +285,7 @@ function renderHardware(hw) {
     $('desc-dgpu').textContent = `検出: ${hw.dgpus[0].name}（最速・Fast-DecoderはCPUで省VRAM運用）`;
   }
   if (hw.igpus && hw.igpus[0]) {
-    $('desc-igpu').textContent = `検出: ${hw.igpus[0].name}（speech.cpp Vulkan でゲーム用dGPU負荷0%）`;
+    $('desc-igpu').textContent = `検出: ${hw.igpus[0].name}（ゲーム用dGPUを使いません。SAC有効時は WSL 3 の Intel iGPU 版で動作）`;
   }
   if (hw.recommended && hw.recommended.message) {
     $('hw-recommend').textContent = `💡 おすすめ: ${hw.recommended.message}`;
@@ -843,10 +843,14 @@ $('preset-wsl3').addEventListener('click', () => {
 });
 $('preset-igpu').addEventListener('click', () => {
   document.querySelector('input[name="computeDevice"][value="igpu"]').checked = true;
-  $('cfg-backend').value = 'speech-cpp';
+  $('cfg-backend').value = 'auto';
+  $('wsl3-build-backend').value = 'igpu';
+  $('cfg-hf-checkpoint').value = 'Aratako/Irodori-TTS-v5-Small-MF';
+  $('cfg-codec-repo').value = 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder';
   $('cfg-speech-model').value = 'irodori-tts-v5-mf';
+  $('cfg-model-precision').value = 'bf16';
   $('cfg-num-steps').value = 0;
-  showToast('iGPU Vulkan プリセットを適用しました（「保存してサーバー再起動」で反映）');
+  showToast('iGPU プリセットを適用しました。SAC有効のPCは、先に上の「自動セットアップ」で Intel iGPU 版を構築してください');
 });
 $('preset-dgpu').addEventListener('click', () => {
   document.querySelector('input[name="computeDevice"][value="dgpu"]').checked = true;

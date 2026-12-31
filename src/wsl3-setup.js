@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
+const { resolveWsl3Image } = require('./config');
 
 /**
  * .bat / .ps1 を一切経由せず、Microsoft 署名済みの wslc.exe（WSL 3）を直接呼び出して
@@ -82,26 +83,29 @@ class Wsl3SetupManager {
 
     const cfg = this.configManager.get();
     const s = cfg.server || {};
-    const imageName = s.wsl3Image || 'onecom-irodori:latest';
     const hfVolume = s.wsl3HfVolume || 'onecom-irodori-hf';
-    const dockerfilePath = path.join(this.pluginDir, 'docker', 'Dockerfile.wsl3');
 
-    if (!fs.existsSync(dockerfilePath)) {
-      throw new Error(`Dockerfile が見つかりません: ${dockerfilePath}`);
-    }
-
-    const sacInfo = await this.sacDetector.detect({ imageName, force: true });
+    const sacInfo = await this.sacDetector.detect({ imageName: resolveWsl3Image(s), force: true });
     if (!sacInfo.wsl3.available || !sacInfo.wsl3.wslcPath) {
       throw new Error('WSL 3 (wslc.exe) が見つかりません。先に「WSL 3 へアップデート」または管理者 PowerShell で wsl --update を実行してください。');
     }
 
     let extra = backendExtra;
-    if (extra === 'auto' || !['cu128', 'cpu'].includes(extra)) {
+    if (extra === 'auto' || !['cu128', 'cpu', 'igpu'].includes(extra)) {
       const hw = this.hardwareDetector
         ? await this.hardwareDetector.detectHardware()
-        : { dgpus: [] };
+        : { dgpus: [], igpus: [] };
+      const hasIntelIgpu = (hw.igpus || []).some((g) => /intel/i.test(`${g.name} ${g.vendor}`));
       const hasNvidia = (hw.dgpus || []).some((g) => /nvidia|geforce|rtx|gtx/i.test(`${g.name} ${g.vendor}`));
-      extra = hasNvidia ? 'cu128' : 'cpu';
+      extra = s.computeDevice === 'igpu' && hasIntelIgpu ? 'igpu' : (hasNvidia ? 'cu128' : 'cpu');
+    }
+
+    // iGPU 版は専用イメージ。ビルドした版に合わせて使用デバイスも切り替える
+    const computeDevice = extra === 'igpu' ? 'igpu' : (s.computeDevice === 'igpu' ? 'auto' : s.computeDevice);
+    const imageName = resolveWsl3Image({ ...s, backend: 'wsl3', computeDevice });
+    const dockerfilePath = path.join(this.pluginDir, 'docker', extra === 'igpu' ? 'Dockerfile.wsl3-igpu' : 'Dockerfile.wsl3');
+    if (!fs.existsSync(dockerfilePath)) {
+      throw new Error(`Dockerfile が見つかりません: ${dockerfilePath}`);
     }
 
     const jobId = crypto.randomUUID();
@@ -189,7 +193,8 @@ class Wsl3SetupManager {
         for (const line of text.split('\n')) {
           if (!line.trim()) continue;
           pushLog(line);
-          lastErr = line.trim();
+          // 末尾の定型文ではなく、実際の失敗理由を表示する
+          if (/^\s*(ERROR:|\S*\s*error:)/i.test(line) || !/error:/i.test(lastErr)) lastErr = line.trim();
         }
       };
       child.stdout.on('data', handleData);
@@ -210,7 +215,7 @@ class Wsl3SetupManager {
         if (code === 0) {
           await this.sacDetector.detect({ imageName, force: true });
           if (autoSwitch) {
-            this.configManager.update({ server: { backend: 'wsl3' } });
+            this.configManager.update({ server: { backend: 'wsl3', computeDevice } });
           }
           job.status = 'completed';
           job.step = 'done';

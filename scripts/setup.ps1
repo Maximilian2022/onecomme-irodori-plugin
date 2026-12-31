@@ -145,7 +145,10 @@ $extractorPython = Join-Path $ExtractorVenv 'Scripts\python.exe'
 if (-not (Test-Path $extractorPython)) {
     & uv venv --python 3.12 $ExtractorVenv
 }
-& uv pip install --python $extractorPython yt-dlp "audio-separator[cpu]"
+# diffq は非商用ライセンス (CC BY-NC 4.0) のため除外する。使用する MDX モデルには不要
+$extractorOverrides = Join-Path $RuntimeDir 'extractor-overrides.txt'
+Set-Content -Path $extractorOverrides -Value "diffq ; python_version < '3'" -Encoding ascii
+& uv pip install --python $extractorPython --override $extractorOverrides yt-dlp "audio-separator[cpu]"
 if ($LASTEXITCODE -ne 0) {
     Write-Host "  警告: extractor-venv のパッケージ導入で問題が発生しました。YouTube抽出を使わない場合は問題ありません。" -ForegroundColor DarkYellow
 } else {
