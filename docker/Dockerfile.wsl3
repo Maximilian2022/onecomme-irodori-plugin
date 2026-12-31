@@ -1,0 +1,38 @@
+# onecom-irodori WSL 3 (wslc.exe) コンテナイメージ
+# Windows Smart App Control (SAC) の影響を受けずに Irodori-TTS-Server と YouTube音声抽出を実行する
+FROM python:3.12-slim
+
+ARG IRODORI_TTS_BACKEND=cu128
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONIOENCODING=utf-8 \
+    UV_LINK_MODE=copy
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    ffmpeg \
+    libsndfile1 \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir uv
+
+# Irodori-TTS-Server 本体セットアップ
+RUN git clone --depth 1 https://github.com/Aratako/Irodori-TTS-Server.git /app/server
+WORKDIR /app/server
+RUN uv sync --python 3.12 --extra ${IRODORI_TTS_BACKEND}
+
+# YouTube 音声抽出・BGM除去環境（CPU版でGPU/VRAMを消費しない）
+RUN uv venv --python 3.12 /opt/extractor-venv \
+    && uv pip install --python /opt/extractor-venv/bin/python yt-dlp "audio-separator[cpu]"
+
+COPY scripts/yt_voice_extract.py /app/yt_voice_extract.py
+
+RUN mkdir -p /app/voices /root/.cache/huggingface
+
+EXPOSE 8088
+
+ENTRYPOINT ["/app/server/.venv/bin/python", "-m", "irodori_openai_tts"]
+CMD ["--host", "0.0.0.0", "--port", "8088"]

@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Irodori ボイスクローン読み上げ 設定</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">🎙️</div>
+        <div>
+          <h1>Irodori ボイスクローン読み上げ</h1>
+          <div class="brand-sub" id="active-route-text">わんコメプラグイン設定パネル</div>
+        </div>
+      </div>
+
+      <div class="status-group">
+        <span class="badge badge-neutral" id="server-status-badge">確認中...</span>
+        <span class="badge badge-latency" id="latency-badge" title="直近のコメント受信→読み上げ開始時間">応答: -- ms</span>
+        <button class="btn btn-sm btn-primary" id="btn-server-start">起動</button>
+        <button class="btn btn-sm" id="btn-server-restart">再起動</button>
+        <button class="btn btn-sm" id="btn-server-stop">停止</button>
+        <button class="btn btn-sm btn-danger" id="btn-queue-clear" title="待機中のコメントと再生を今すぐ止めます">⏹ キュー停止</button>
+      </div>
+    </header>
+
+    <div id="banner-alert" class="banner hidden"></div>
+
+    <div id="boot-progress-panel" class="boot-progress-panel hidden">
+      <div class="boot-progress-head">
+        <span style="display:flex;align-items:center;gap:8px;">
+          <span class="spinner"></span>
+          <span id="boot-phase-text">TTS サーバーを起動しています...</span>
+        </span>
+        <span class="mono" id="boot-elapsed-text">00:00</span>
+      </div>
+      <div class="progress-bar"><div class="progress-fill indeterminate"></div></div>
+      <div class="muted small" id="boot-log-line"></div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="voice">🎙️ 声の設定</button>
+      <button class="tab" data-tab="integration">🔌 わんコメ・OBS連携</button>
+      <button class="tab" data-tab="performance">⚡ 省負荷・GPU / NPU</button>
+      <button class="tab" data-tab="logs">📋 ログ・診断</button>
+    </nav>
+
+    <main class="content">
+      <!-- タブ1：声の設定 -->
+      <section class="tab-panel active" id="tab-voice">
+        <div class="card">
+          <div class="card-head">
+            <h2>1. 使用する声（参照音声）</h2>
+            <span class="muted">10〜30秒のクリアな声を入れるだけで、その声で読み上げます。</span>
+          </div>
+          <div id="voice-list" class="voice-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>2. 自分の声を登録する（3通りの方法）</h2>
+          </div>
+
+          <div class="grid-3">
+            <!-- 方法A：ファイルD&D -->
+            <div class="subcard">
+              <h3>📁 音声ファイルから登録</h3>
+              <div id="dropzone" class="dropzone">
+                <p>ここに音声ファイルをドラッグ＆ドロップ<br /><span class="muted">またはクリックして選択</span></p>
+                <span class="muted small">WAV / MP3 / FLAC / M4A / OGG 対応</span>
+                <input type="file" id="file-input" accept="audio/*,.wav,.mp3,.flac,.m4a,.ogg,.opus" hidden />
+              </div>
+              <label class="field">
+                <span>登録名（省略時はファイル名）</span>
+                <input type="text" id="upload-voice-name" placeholder="例: my_voice" />
+              </label>
+            </div>
+
+            <!-- 方法B：マイク録音 -->
+            <div class="subcard">
+              <h3>🎤 その場でマイク録音</h3>
+              <p class="muted small">BGMを止めて、静かな場所で10〜20秒ほど自然に話してください。</p>
+              <label class="field">
+                <span>登録名</span>
+                <input type="text" id="rec-voice-name" value="my_voice" />
+              </label>
+              <div class="rec-controls">
+                <button class="btn btn-primary" id="btn-rec-start">● 録音開始</button>
+                <button class="btn btn-danger" id="btn-rec-stop" disabled>■ 停止して登録</button>
+                <span id="rec-timer" class="mono">00:00</span>
+              </div>
+              <div class="meter-wrap">
+                <div class="meter-bar" id="rec-meter"></div>
+              </div>
+              <div id="rec-status" class="muted small"></div>
+            </div>
+
+            <!-- 方法C：YouTube URL抽出 -->
+            <div class="subcard">
+              <h3>▶️ YouTube からBGM除去して登録</h3>
+              <p class="muted small warning-text">※ ご自身の配信や、利用許可を得た音声のみ使用してください。</p>
+              <label class="field">
+                <span>YouTube URL</span>
+                <input type="url" id="yt-url" placeholder="https://www.youtube.com/watch?v=..." />
+              </label>
+              <div class="row-2">
+                <label class="field">
+                  <span>登録名</span>
+                  <input type="text" id="yt-voice-id" placeholder="例: my_yt_voice" />
+                </label>
+                <label class="field">
+                  <span>開始時刻</span>
+                  <input type="text" id="yt-start" value="0:30" placeholder="例: 1:20" />
+                </label>
+              </div>
+              <div class="row-2">
+                <label class="field">
+                  <span>取得長さ (秒)</span>
+                  <input type="number" id="yt-duration" value="40" min="5" max="120" />
+                </label>
+                <label class="field">
+                  <span>最終最大長 (秒)</span>
+                  <input type="number" id="yt-max-clip" value="20" min="5" max="60" />
+                </label>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="yt-remove-bgm" checked />
+                <span>BGM・ゲーム音・雑音をAI除去する（CPU処理）</span>
+              </label>
+              <button class="btn btn-primary full-width" id="btn-yt-extract">BGM除去して自動登録</button>
+              <div id="yt-progress-wrap" class="hidden">
+                <div class="progress-head">
+                  <span style="display:flex;align-items:center;gap:6px;">
+                    <span class="spinner" id="yt-spinner"></span>
+                    <span id="yt-progress-text" class="muted small">準備中...</span>
+                  </span>
+                  <span class="mono small" id="yt-elapsed">00:00</span>
+                </div>
+                <div class="progress-bar"><div class="progress-fill animated" id="yt-progress-fill"></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>3. 話し方・声の調整</h2>
+          </div>
+
+          <div class="preset-chips" id="style-presets"></div>
+
+          <div class="row-2">
+            <label class="field">
+              <span>スタイル指示（日本語OK）</span>
+              <input type="text" id="cfg-style-caption" placeholder="例: 明るく元気で、楽しそうな話し方。" />
+            </label>
+            <label class="field">
+              <span>インラインタグ（英語・先頭自動付与）</span>
+              <input type="text" id="cfg-inline-tag" placeholder="例: [cheerful, animated]" />
+            </label>
+          </div>
+
+          <div class="grid-3">
+            <label class="field">
+              <span>話速: <strong id="val-speed">1.00x</strong></span>
+              <input type="range" id="cfg-speed" min="0.5" max="2.0" step="0.05" value="1.0" />
+            </label>
+            <label class="field">
+              <span>音量: <strong id="val-volume">85%</strong></span>
+              <input type="range" id="cfg-volume" min="0" max="1" step="0.05" value="0.85" />
+            </label>
+            <div class="field">
+              <label class="checkbox-row">
+                <input type="checkbox" id="cfg-seed-enabled" checked />
+                <span>声の安定化（シード固定）</span>
+              </label>
+              <input type="number" id="cfg-seed" value="42" min="0" max="2147483647" />
+            </div>
+          </div>
+
+          <div class="actions-row">
+            <button class="btn btn-primary" id="btn-save-voice">設定を保存</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>4. テスト読み上げ</h2>
+            <span class="muted small" id="test-latency-text"></span>
+          </div>
+          <div class="test-row">
+            <input type="text" id="test-text" value="こんにちは！今日も配信を見に来てくれてありがとう！" />
+            <button class="btn btn-primary" id="btn-test-browser">🔊 ブラウザで試聴</button>
+            <button class="btn" id="btn-test-pc">📢 PC/OBSで再生</button>
+          </div>
+          <audio id="test-audio" controls class="full-width hidden"></audio>
+        </div>
+      </section>
+
+      <!-- タブ2：わんコメ・OBS連携 -->
+      <section class="tab-panel" id="tab-integration">
+        <div class="card">
+          <div class="card-head">
+            <h2>連携モードの選択</h2>
+          </div>
+
+          <label class="checkbox-row big-toggle">
+            <input type="checkbox" id="cfg-enabled" checked />
+            <span>プラグインの読み上げ機能を有効にする</span>
+          </label>
+
+          <div class="radio-cards">
+            <label class="radio-card">
+              <input type="radio" name="integrationMode" value="plugin" checked />
+              <div>
+                <strong>プラグイン完結モード（おすすめ）</strong>
+                <p class="muted small">わんコメのコメントを自動で受け取り、このプラグイン内で生成・再生します。OBS音声分離もすぐ使えます。</p>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="integrationMode" value="openai_tts" />
+              <div>
+                <strong>わんコメ v9 標準 OpenAI TTS 連携モード</strong>
+                <p class="muted small">再生や出力デバイス選択をわんコメ本体に任せます。プラグインはサーバー管理と声設定の自動反映だけ担当します。</p>
+              </div>
+            </label>
+          </div>
+
+          <div id="mode-plugin-box" class="info-box">
+            <h3>出力先（プラグイン完結モード）</h3>
+            <div class="row-3-inline">
+              <label class="checkbox-row"><input type="radio" name="playbackTarget" value="pc" checked /><span>PC既定スピーカー</span></label>
+              <label class="checkbox-row"><input type="radio" name="playbackTarget" value="browser" /><span>OBSブラウザソース</span></label>
+              <label class="checkbox-row"><input type="radio" name="playbackTarget" value="both" /><span>両方</span></label>
+            </div>
+            <div class="copy-row">
+              <span class="muted small">OBSブラウザソース用URL（音声だけ分離できます）：</span>
+              <code id="url-player">http://127.0.0.1:18765/player.html</code>
+              <button class="btn btn-sm" data-copy="url-player">コピー</button>
+            </div>
+            <p class="muted small">※ わんコメ側で「読み上げ」が ON になっているとコメントがこのプラグインへ渡されます。二重読み上げは自動で防止されます。</p>
+          </div>
+
+          <div id="mode-openai-box" class="info-box hidden">
+            <h3>わんコメ v9 の「OpenAI TTS」設定に入れる値</h3>
+            <div class="copy-row">
+              <span class="muted small">Base URL：</span>
+              <code id="url-openai">http://127.0.0.1:18765/v1</code>
+              <button class="btn btn-sm" data-copy="url-openai">コピー</button>
+            </div>
+            <div class="copy-row">
+              <span class="muted small">Model：</span>
+              <code id="openai-model-name">irodori-tts</code>
+              <button class="btn btn-sm" data-copy="openai-model-name">コピー</button>
+            </div>
+            <p class="muted small">※ この設定UIで選んだ声・スタイル・シードが自動で反映されます。</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>コメント渋滞対策・起動設定</h2>
+          </div>
+          <div class="grid-3">
+            <label class="field">
+              <span>最大読み上げ文字数</span>
+              <input type="number" id="cfg-max-text-length" min="10" max="500" value="80" />
+            </label>
+            <label class="field">
+              <span>待機キュー上限（超過時は古いものをスキップ）</span>
+              <input type="number" id="cfg-max-queue-size" min="1" max="50" value="5" />
+            </label>
+            <label class="field">
+              <span>応答目標時間 (ms)</span>
+              <input type="number" id="cfg-latency-target" min="200" max="10000" value="1000" />
+            </label>
+          </div>
+          <div class="checkbox-stack">
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-skip-url" checked />
+              <span>URLや記号だけのコメントは読み上げない</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-auto-start" checked />
+              <span>わんコメ起動時に TTS サーバーを自動で起動する（終了時は自動停止）</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-warmup" checked />
+              <span>起動時にウォームアップ推論を行い、1通目から1秒以内レスポンスにする</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-fallback" />
+              <span>サーバー停止中・起動中はわんコメ標準の読み上げに一時退避する</span>
+            </label>
+          </div>
+          <div class="actions-row">
+            <button class="btn btn-primary" id="btn-save-integration">設定を保存</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- タブ3：省負荷・GPU / NPU -->
+      <section class="tab-panel" id="tab-performance">
+        <div class="card sac-card">
+          <div class="card-head">
+            <h2>🛡️ Windows SAC 対策 & WSL 3（wslc.exe）自動セットアップ</h2>
+            <button class="btn btn-sm" id="btn-refresh-sac">🔄 再診断</button>
+          </div>
+          <div id="sac-grid" class="hw-grid"></div>
+          <p class="muted small">
+            WSL 3 コンテナモードなら、Windows の <strong>Smart App Control (SAC)</strong> を切らずに、Docker Desktop も不要で安全に Irodori-TTS と YouTube BGM除去を利用できます。
+          </p>
+          <div class="actions-row" style="flex-wrap:wrap;align-items:center;">
+            <select id="wsl3-build-backend" style="max-width:220px;">
+              <option value="auto">自動（NVIDIA GPUがあればCUDA）</option>
+              <option value="cu128">CUDA GPU 版 (cu128)</option>
+              <option value="cpu">CPU のみ版</option>
+            </select>
+            <button class="btn btn-primary" id="btn-wsl3-setup">🚀 WSL 3 環境を自動セットアップ（SAC安全）</button>
+            <button class="btn" id="btn-wsl3-update">⬆ WSL 3 へアップデート (wsl --update)</button>
+          </div>
+          <div id="wsl3-update-progress" class="hidden" style="margin-top:10px;">
+            <div class="progress-head">
+              <span style="display:flex;align-items:center;gap:6px;">
+                <span class="spinner"></span>
+                <span id="wsl3-update-text">wsl --update を実行中...</span>
+              </span>
+              <span class="mono small" id="wsl3-update-elapsed">00:00</span>
+            </div>
+            <div class="progress-bar"><div class="progress-fill indeterminate"></div></div>
+          </div>
+          <div id="wsl3-progress-wrap" class="hidden" style="margin-top:10px;">
+            <div class="progress-head">
+              <span style="display:flex;align-items:center;gap:6px;">
+                <span class="spinner" id="wsl3-spinner"></span>
+                <span id="wsl3-progress-text">コンテナビルド準備中...</span>
+              </span>
+              <span class="mono small"><span id="wsl3-progress-pct">0%</span> / <span id="wsl3-elapsed">00:00</span></span>
+            </div>
+            <div class="progress-bar"><div class="progress-fill animated" id="wsl3-progress-fill"></div></div>
+            <pre id="wsl3-log-box" class="mini-log"></pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>検出されたハードウェア（dGPU / iGPU / NPU）</h2>
+            <button class="btn btn-sm" id="btn-refresh-hw">🔄 再検出</button>
+          </div>
+          <div id="hw-list" class="hw-grid"></div>
+          <div id="hw-recommend" class="muted small"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>ワンクリックおすすめプリセット</h2>
+          </div>
+          <div class="preset-buttons">
+            <button class="btn btn-primary" id="preset-wsl3">🛡️ SAC完全対応・WSL 3 モード（推奨）</button>
+            <button class="btn" id="preset-igpu">🎮 ゲーム優先（iGPU Vulkan・dGPU負荷0%）</button>
+            <button class="btn" id="preset-dgpu">⚡ 最速1秒以内（dGPU + Fast-Decoder CPU）</button>
+            <button class="btn" id="preset-npu">🧠 NPU（実験的・自動フォールバック付）</button>
+            <button class="btn" id="preset-cpu">💻 CPU のみ（省電力）</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>推論デバイス・バックエンド設定</h2>
+          </div>
+
+          <div class="radio-cards grid-2-cards" id="device-radios">
+            <label class="radio-card">
+              <input type="radio" name="computeDevice" value="auto" checked />
+              <div>
+                <strong>自動（おすすめ）</strong>
+                <p class="muted small">検出したPC環境と導入済みランタイムから最適なデバイスを選びます。</p>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="computeDevice" value="dgpu" />
+              <div>
+                <strong>dGPU（専用GPU）</strong>
+                <p class="muted small" id="desc-dgpu">最も高速（1秒以内に余裕）。Fast-DecoderはCPUで省VRAM運用。</p>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="computeDevice" value="igpu" />
+              <div>
+                <strong>iGPU（内蔵GPU・ゲーム負荷ゼロ）</strong>
+                <p class="muted small" id="desc-igpu">speech.cpp (Vulkan) で内蔵GPUを使用。ゲーム用dGPUのVRAM消費を0にします。</p>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="computeDevice" value="npu" />
+              <div>
+                <strong>NPU（実験的）</strong>
+                <p class="muted small" id="desc-npu">現在は専用OpenVINO/ONNXランタイム未設定時、下のフォールバック先で安全に起動します。</p>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="computeDevice" value="cpu" />
+              <div>
+                <strong>CPU のみ</strong>
+                <p class="muted small">GPUを一切使わずに動作させます（speech.cpp 推奨）。</p>
+              </div>
+            </label>
+          </div>
+
+          <div id="npu-options-box" class="info-box hidden">
+            <h3>🧠 NPU 設定（実験的）</h3>
+            <p class="muted small">
+              現在、公式 <code>Irodori-TTS-Server</code> と <code>speech.cpp</code> は Windows NPU のネイティブ推論に未対応です。
+              将来の OpenVINO / ONNX-NPU 互換サーバーを指定しない場合、選択したフォールバック先へ自動で切り替わります。
+            </p>
+            <div class="grid-3">
+              <label class="field">
+                <span>未対応時のフォールバック先</span>
+                <select id="cfg-npu-fallback">
+                  <option value="igpu">iGPU（Vulkan・おすすめ）</option>
+                  <option value="cpu">CPU</option>
+                  <option value="dgpu">dGPU（CUDA）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>外部NPU互換サーバーURL（任意）</span>
+                <input type="url" id="cfg-npu-url" placeholder="例: http://127.0.0.1:18090" />
+              </label>
+              <label class="field">
+                <span>カスタムNPU起動コマンド（任意）</span>
+                <input type="text" id="cfg-npu-command" placeholder="例: C:\npu-tts\server.exe --port 18088" />
+              </label>
+            </div>
+          </div>
+
+          <div class="row-2" style="margin-top: 14px;">
+            <label class="field">
+              <span>推論バックエンド</span>
+              <select id="cfg-backend">
+                <option value="auto">自動（SAC有効＆WSL3構築済みならWSL3を自動選択）</option>
+                <option value="wsl3">WSL 3 コンテナ（wslc.exe・SAC完全対応・Docker不要）</option>
+                <option value="irodori-server">Irodori-TTS-Server（Windows PyTorch CUDA / Fast-Decoder）</option>
+                <option value="speech-cpp">speech.cpp（Vulkan iGPU / dGPU / CPU 超軽量）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>複数GPUがある場合の優先名（任意）</span>
+              <input type="text" id="cfg-preferred-device" placeholder="例: Intel(R) Graphics や Vulkan0" />
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>モデル・省VRAM詳細設定</h2>
+          </div>
+
+          <div class="row-2">
+            <label class="field">
+              <span>Irodori-TTS-Server 用モデル</span>
+              <select id="cfg-hf-checkpoint"></select>
+            </label>
+            <label class="field">
+              <span>speech.cpp（Vulkan/CPU）用モデル</span>
+              <select id="cfg-speech-model"></select>
+            </label>
+          </div>
+
+          <div class="row-2">
+            <label class="field">
+              <span>音声デコーダー（Irodori-TTS-Server）</span>
+              <input type="text" id="cfg-codec-repo" value="Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder" />
+            </label>
+            <label class="field">
+              <span>推論ステップ数（0＝モデル自動: MFは4ステップ）</span>
+              <input type="number" id="cfg-num-steps" min="0" max="100" value="0" />
+            </label>
+          </div>
+
+          <div class="grid-3">
+            <label class="field">
+              <span>デコーダー実行デバイス</span>
+              <select id="cfg-codec-device">
+                <option value="cpu">CPU（超省VRAM・15.8ms高速・推奨）</option>
+                <option value="auto">自動</option>
+                <option value="cuda">CUDA（GPU）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>モデル精度（GPU時）</span>
+              <select id="cfg-model-precision">
+                <option value="bf16">bf16（省VRAM・高速・推奨）</option>
+                <option value="fp32">fp32（標準）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>VRAMキャッシュ解放間隔（回数）</span>
+              <input type="number" id="cfg-empty-cache" min="0" max="100" value="5" />
+            </label>
+          </div>
+
+          <div class="checkbox-stack">
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-sdpa-cudnn-off" checked />
+              <span>可変長コメント高速化（IRODORI_SDPA_CUDNN=0）を有効にする</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-preload" checked />
+              <span>サーバー起動時にモデルを先読みする（初回読み上げの遅延防止）</span>
+            </label>
+          </div>
+
+          <div class="actions-row">
+            <button class="btn btn-primary" id="btn-save-perf-restart">💾 保存してサーバー再起動</button>
+            <button class="btn" id="btn-save-perf">保存のみ</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- タブ4：ログ・診断 -->
+      <section class="tab-panel" id="tab-logs">
+        <div class="card">
+          <div class="card-head">
+            <h2>セットアップ診断</h2>
+          </div>
+          <div id="diag-grid" class="hw-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>直近のレイテンシ履歴（目標: 1秒以内）</h2>
+            <span class="muted small" id="latency-summary-text">まだ計測データがありません</span>
+          </div>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>時刻</th>
+                <th>テキスト</th>
+                <th>合成時間</th>
+                <th>合計（開始まで）</th>
+                <th>判定</th>
+              </tr>
+            </thead>
+            <tbody id="latency-table-body">
+              <tr><td colspan="5" class="muted">データなし</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>リアルタイムログ</h2>
+            <div class="actions-inline">
+              <label class="checkbox-row"><input type="checkbox" id="log-auto-refresh" checked /><span>自動更新</span></label>
+              <button class="btn btn-sm" id="btn-copy-logs">コピー</button>
+            </div>
+          </div>
+          <pre id="log-box" class="log-box"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

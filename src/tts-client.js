@@ -1,0 +1,267 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { sanitizeVoiceId, ensureDir, safeUnlink } = require('./utils');
+
+// Irodori-TTS-Server がスキャン可能な拡張子一覧
+const SUPPORTED_VOICE_EXTS = new Set([
+  '.wav', '.flac', '.mp3', '.m4a', '.ogg', '.opus', '.aac', '.webm',
+  '.pt', '.pth', '.safetensors',
+]);
+
+// MIMEタイプ簡易マップ
+const AUDIO_MIME_TYPES = {
+  '.wav': 'audio/wav',
+  '.flac': 'audio/flac',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.aac': 'audio/aac',
+  '.webm': 'audio/webm',
+};
+
+/**
+ * 読み上げテキストを配信向けに前処理する
+ */
+function preprocessText(rawText, cfg) {
+  let text = String(rawText || '').replace(/\r?\n/g, ' ').trim();
+  if (!text) return '';
+
+  const withoutUrls = text.replace(/https?:\/\/\S+/gi, '').replace(/\s+/g, ' ').trim();
+  if (cfg.skipEmptyOrUrlOnly) {
+    text = withoutUrls;
+    if (!text || /^[\s\p{P}\p{S}]+$/u.test(text)) {
+      return '';
+    }
+  } else {
+    text = withoutUrls || text;
+  }
+
+  const maxLen = Math.max(10, Number(cfg.maxTextLength) || 80);
+  if (text.length > maxLen) {
+    text = `${text.slice(0, maxLen)}、以下略`;
+  }
+  return text;
+}
+
+/**
+ * Irodori-TTS-Server / speech.cpp 共通APIクライアント兼 voices/ 管理
+ */
+class TtsClient {
+  constructor({ voicesDir, logger }) {
+    this.voicesDir = voicesDir;
+    this.logger = logger;
+    ensureDir(voicesDir);
+  }
+
+  listVoices() {
+    ensureDir(this.voicesDir);
+    const items = [];
+    for (const entry of fs.readdirSync(this.voicesDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!SUPPORTED_VOICE_EXTS.has(ext)) continue;
+      const fullPath = path.join(this.voicesDir, entry.name);
+      try {
+        const stat = fs.statSync(fullPath);
+        const id = path.basename(entry.name, path.extname(entry.name));
+        items.push({
+          id,
+          filename: entry.name,
+          ext,
+          size: stat.size,
+          mtime: stat.mtime.toISOString(),
+          playable: Boolean(AUDIO_MIME_TYPES[ext]),
+        });
+      } catch {
+        // スキップ
+      }
+    }
+    items.sort((a, b) => b.mtime.localeCompare(a.mtime));
+    return items;
+  }
+
+  findVoiceFile(voiceId) {
+    const safeId = sanitizeVoiceId(voiceId);
+    const voices = this.listVoices();
+    const hit = voices.find((v) => v.id === voiceId || v.id === safeId);
+    if (!hit) return null;
+    const fullPath = path.join(this.voicesDir, hit.filename);
+    if (!fullPath.startsWith(path.resolve(this.voicesDir))) return null;
+    return {
+      ...hit,
+      fullPath,
+      mimeType: AUDIO_MIME_TYPES[hit.ext] || 'application/octet-stream',
+    };
+  }
+
+  saveVoiceFile(rawName, buffer, rawExt = '.wav') {
+    ensureDir(this.voicesDir);
+    const voiceId = sanitizeVoiceId(rawName);
+    let ext = String(rawExt || '.wav').toLowerCase();
+    if (!ext.startsWith('.')) ext = `.${ext}`;
+    if (!SUPPORTED_VOICE_EXTS.has(ext)) {
+      throw new Error(`未対応のファイル形式です: ${ext}`);
+    }
+    for (const existing of this.listVoices()) {
+      if (existing.id === voiceId) {
+        safeUnlink(path.join(this.voicesDir, existing.filename));
+      }
+    }
+    const filename = `${voiceId}${ext}`;
+    const fullPath = path.join(this.voicesDir, filename);
+    fs.writeFileSync(fullPath, buffer);
+    return {
+      id: voiceId,
+      filename,
+      ext,
+      size: buffer.length,
+    };
+  }
+
+  deleteVoiceFile(voiceId) {
+    const target = this.findVoiceFile(voiceId);
+    if (!target) return false;
+    safeUnlink(target.fullPath);
+    return true;
+  }
+
+  resolveVoiceId(preferredVoice) {
+    const voices = this.listVoices();
+    const wanted = String(preferredVoice || '').trim();
+    if (wanted === 'none') return 'none';
+    if (wanted && voices.some((v) => v.id === wanted)) return wanted;
+    if (voices.length > 0) return voices[0].id;
+    return 'none';
+  }
+
+  /**
+   * バックエンド別の `/v1/audio/speech` JSONペイロードを構築する
+   * ※ speech.cpp は未知のフィールドを400で拒否するため、irodori オブジェクトを絶対に付与しない
+   * @param {string} text
+   * @param {Object} cfg
+   * @param {Object} [overrides]
+   * @param {'irodori-server'|'speech-cpp'|'custom-npu'} [activeBackend]
+   */
+  buildSpeechPayload(text, cfg, overrides = {}, activeBackend = 'irodori-server') {
+    const cleanText = overrides.skipPreprocess
+      ? String(text || '').trim()
+      : preprocessText(text, cfg);
+    if (!cleanText) return null;
+
+    const inlineTag = overrides.inlineTag !== undefined
+      ? String(overrides.inlineTag || '').trim()
+      : String(cfg.inlineTag || '').trim();
+    const input = inlineTag && !cleanText.startsWith('[')
+      ? `${inlineTag}${cleanText}`
+      : cleanText;
+
+    const voice = this.resolveVoiceId(
+      overrides.voice !== undefined ? overrides.voice : cfg.voice
+    );
+    const speed = Math.min(4.0, Math.max(0.25, Number(overrides.speed !== undefined ? overrides.speed : cfg.speed) || 1.0));
+    const responseFormat = overrides.responseFormat || 'wav';
+    const seedEnabled = overrides.seedEnabled !== undefined ? overrides.seedEnabled : cfg.seedEnabled;
+    const seedVal = Number(overrides.seed !== undefined ? overrides.seed : cfg.seed);
+    const numSteps = Number(overrides.numSteps !== undefined ? overrides.numSteps : cfg.numSteps);
+    const styleCaption = overrides.styleCaption !== undefined
+      ? String(overrides.styleCaption || '').trim()
+      : String(cfg.styleCaption || '').trim();
+
+    // speech.cpp 互換フラットペイロード
+    if (activeBackend === 'speech-cpp') {
+      const payload = {
+        input,
+        voice,
+        response_format: responseFormat === 'pcm' ? 'pcm' : 'wav',
+        speed,
+      };
+      if (styleCaption) {
+        payload.instructions = styleCaption;
+      }
+      if (seedEnabled && Number.isInteger(seedVal) && seedVal >= 0) {
+        payload.seed = seedVal;
+      }
+      if (Number.isInteger(numSteps) && numSteps > 0) {
+        payload.steps = numSteps;
+      }
+      return payload;
+    }
+
+    // Irodori-TTS-Server / OpenAI互換プロキシ標準ペイロード
+    const irodori = {
+      chunking_enabled: Boolean(
+        overrides.chunkingEnabled !== undefined ? overrides.chunkingEnabled : cfg.chunkingEnabled
+      ),
+    };
+    if (seedEnabled && Number.isInteger(seedVal) && seedVal >= 0) {
+      irodori.seed = seedVal;
+    }
+    if (Number.isInteger(numSteps) && numSteps > 0) {
+      irodori.num_steps = numSteps;
+    }
+    if (styleCaption) {
+      irodori.style_caption = styleCaption;
+    }
+    if (overrides.extraIrodori && typeof overrides.extraIrodori === 'object') {
+      Object.assign(irodori, overrides.extraIrodori);
+    }
+
+    return {
+      model: 'irodori-tts',
+      input,
+      voice,
+      response_format: responseFormat,
+      speed,
+      irodori,
+    };
+  }
+
+  /**
+   * 音声合成APIを呼び出してWAVバイナリと合成所要時間(synthMs)を返す
+   */
+  async synthesize(text, cfg, overrides = {}, activeBackend = 'irodori-server', baseUrlOverride = null) {
+    const payload = this.buildSpeechPayload(text, cfg, overrides, activeBackend);
+    if (!payload) {
+      return null;
+    }
+
+    const baseUrl = (baseUrlOverride || `http://${cfg.ttsHost || '127.0.0.1'}:${cfg.ttsPort || 18088}`).replace(/\/+$/, '');
+    const timeoutMs = Number(overrides.timeoutMs) || 60000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const t0 = Date.now();
+
+    try {
+      const res = await fetch(`${baseUrl}/v1/audio/speech`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`TTSサーバー応答エラー (${res.status}): ${errBody.slice(0, 300)}`);
+      }
+      const arrayBuf = await res.arrayBuffer();
+      const synthMs = Date.now() - t0;
+      return {
+        buffer: Buffer.from(arrayBuf),
+        contentType: res.headers.get('content-type') || 'audio/wav',
+        synthMs,
+        payload,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+module.exports = {
+  TtsClient,
+  preprocessText,
+  SUPPORTED_VOICE_EXTS,
+  AUDIO_MIME_TYPES,
+};

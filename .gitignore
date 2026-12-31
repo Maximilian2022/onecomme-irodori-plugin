@@ -1,0 +1,52 @@
+# ランタイム・仮想環境
+runtime/
+*.pid
+
+# 登録された音声データ（個人情報・ボイスクローン元データ）
+voices/*.wav
+voices/*.flac
+voices/*.mp3
+voices/*.m4a
+voices/*.ogg
+voices/*.opus
+voices/*.aac
+voices/*.webm
+voices/*.pt
+voices/*.pth
+voices/*.safetensors
+!voices/.gitkeep
+
+# ログ・実行状態
+logs/
+*.log
+state.json
+node_modules/
+
+# OS一時ファイル
+.DS_Store
+Thumbs.db
+
+# Python キャッシュ
+__pycache__/
+*.pyc
+*.pyo
+
+# AI関連メモ・作業ドキュメント
+docs/memo.md
+docs/memory.md
+docs/remediation_history.md
+docs/*_memo.md
+docs/ai_*.md
+.agent/
+.claude/
+.cursor/
+
+# ローカル環境情報・個別設定
+.env
+.env.*
+*.local
+*.local.json
+config.local.*
+local_env*
+hardware*.json
+sac*.json

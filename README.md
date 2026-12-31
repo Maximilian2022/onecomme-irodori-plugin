@@ -1,0 +1,82 @@
+# onecom-irodori（わんコメ × Irodori-TTS ボイスクローン読み上げプラグイン）
+
+わんコメのコメント読み上げを **Irodori-TTS**（ボイスクローン対応）で行い、**自分の声** で読み上げられるプラグインです。  
+詳しくない配信者でも迷わず導入・操作できるように設計しています。
+
+## 主な特徴
+
+- **わんコメと完全自動連動**：わんコメを起動すると推論サーバーが自動で立ち上がり、終了すると自動で停止します。
+- **コメント受信 → 読み上げ開始 1秒以内を目標に最適化**：
+  - `Aratako/Irodori-TTS-v5-Small-MF`（MeanFlow 4ステップ蒸留）＋ `Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder`（軽量・高速デコーダー）をデフォルト採用
+  - 起動時ウォームアップ推論、再生ワーカー事前起動、先読み並列合成、`.voice.gguf` 参照音声キャッシュ
+  - 設定画面ヘッダーと診断タブで **応答時間（ms）と1秒以内達成率** を確認可能
+- **Windows Smart App Control (SAC) 完全対策（WSL 3 モード搭載）**：
+  - Docker Desktop 不要・Microsoft 署名済みの **WSL 3 (`wslc.exe`)** で `Irodori-TTS-Server` と YouTube BGM 除去を Linux コンテナ内実行するため、**SAC を無効化せずに安全に動作**
+  - `.bat` / `.ps1` を一切使わず、**設定画面からワンクリックで WSL 3 自動セットアップ**（動くストライプ進捗バー・経過時間・ビルドログ付き）
+  - PC の SAC 状態（ON / 評価 / OFF）と `WinError 4551` 等のブロックを自動診断して案内
+- **dGPU / iGPU / NPU（実験的）を選択可能**：
+  - **WSL 3 コンテナ（SAC完全対応・おすすめ）**：`wslc.exe` 経由で GPU パススルーまたは CPU 動作
+  - **dGPU（専用GPU）**：`Irodori-TTS-Server`（PyTorch CUDA）＋ **`Aratako/Irodori-TTS-v5-Small-MF`** ＋ **`Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder`**（デフォルト `cpu` 実行で省VRAM＆高速デコード）
+  - **iGPU（内蔵GPU）**：`nyosegawa/speech.cpp`（Vulkan）で **ゲーム＋OBS用 dGPU の負荷・VRAM消費を 0%** にできます
+  - **NPU（実験的）**：PCの NPU（例：`Intel(R) AI Boost`）を自動検出。現在は専用 OpenVINO/ONNX ランタイム未設定時に選択したフォールバック先（既定：iGPU）へ自動切替し、将来のカスタムNPUサーバーURL/コマンドも指定可能
+  - **CPU のみ**：GPUを使わずに動作
+- **カンタン3通りの自分の声登録（GUI）**：
+  1. 音声ファイルのドラッグ＆ドロップ（WAV / MP3 / FLAC / M4A 等）
+  2. その場でマイク録音
+  3. **YouTube URL から指定区間のみ取得し、AIでBGM・雑音を除去して自動登録**（CPU処理でGPU負荷ゼロ）
+- **2つの連携モード**：
+  - **プラグイン完結モード（おすすめ）**：PCスピーカー再生、または OBS ブラウザソース（`http://127.0.0.1:18765/player.html`）で音声分離
+  - **わんコメ v9 標準 OpenAI TTS 連携モード**：Base URL `http://127.0.0.1:18765/v1` / Model `irodori-tts`
+
+---
+
+## かんたん導入手順（初回のみ）
+
+### 方法A：WSL 3 モード（SAC完全対応・おすすめ / `.bat` 不要）
+1. **`install-to-onecomme.bat` をダブルクリック**してわんコメへ登録します（手動で `%APPDATA%\onecomme\plugins\onecom-irodori` へ配置・リンクしてもOK）。
+2. わんコメを起動し、**「…」→「連携」→「プラグイン」→「再読み込み」** で **「Irodori ボイスクローン読み上げ」** を **ON** にします。
+3. **http://127.0.0.1:18765/** を開き、**「⚡ 省負荷・GPU / NPU」タブ → 「🚀 WSL 3 環境を自動セットアップ（SAC安全）」** をクリックします。
+   - 進捗バーとビルドログを見ながら自動構築が完了すれば、そのまま読み上げを開始できます。
+   - ※ WSL 3 が未導入の場合は、同じカードの「⬆ WSL 3 へアップデート (`wsl --update`)」を押してください。
+
+### 方法B：Windows ネイティブモード（SAC が OFF の環境・iGPU Vulkan 利用時）
+1. **`setup.bat` をダブルクリック**して実行します（`Irodori-TTS-Server`、`speech.cpp`、`extractor-venv` を自動導入）。
+2. **`install-to-onecomme.bat` をダブルクリック**してわんコメへ登録します。
+3. わんコメでプラグインを **ON** にし、**http://127.0.0.1:18765/** から声を登録します。
+
+---
+
+## バックエンド・デバイスの選び方
+
+| 選択肢 | 使うエンジン | こんな人におすすめ |
+| --- | --- | --- |
+| **WSL 3 コンテナ** | `wslc.exe`（Linux コンテナ） | **Windows SAC が ON** で安全に動かしたい・Docker Desktop を使いたくない |
+| **dGPU（専用GPU）** | `Irodori-TTS-Server`（CUDA） | 1秒以内の最速・最高品質重視（Fast-DecoderはCPU実行で省VRAM） |
+| **iGPU（内蔵GPU）** | `speech.cpp`（Vulkan） | **重いゲーム＋OBS配信中**に dGPU の負荷・VRAM消費を 0% にしたい |
+| **NPU（実験的）** | カスタムNPU / 自動フォールバック | Intel AI Boost 等を搭載。将来のOpenVINO/ONNX-NPUランタイムを接続可能（未設定時は自動フォールバック） |
+| **CPU のみ** | `speech.cpp` / `Irodori-TTS-Server` | GPUが無い環境・完全にGPUを空けたい環境 |
+
+---
+
+## 開発者・動作確認コマンド
+
+```powershell
+# 構文チェック
+npm run check
+
+# 自動検証テスト（モックTTSサーバー使用）
+npm test
+
+# わんコメ無しでスタンドアロン起動（UI確認用）
+npm start
+```
+
+---
+
+## ご利用上の注意
+
+- ボイスクローン（特に YouTube URL 抽出機能）は、**ご自身の声または本人の明示的な許可を得た音声のみ** に使用してください。
+- 各モデルのライセンスは Hugging Face のモデルカードをご確認ください。
+  - `Aratako/Irodori-TTS-v5-Small-MF`
+  - `Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder`
+  - `nyosegawa/speech.cpp`

@@ -1,0 +1,251 @@
+'use strict';
+
+const fs = require('fs');
+const { execFile } = require('child_process');
+
+// Smart App Control (SAC) ブロックを示す代表的なエラーパターン
+const SAC_BLOCK_PATTERNS = [
+  /\b4551\b/i,
+  /WinError\s*4551/i,
+  /0xC0E90009/i,
+  /0x800711C7/i,
+  /Application Control policy/i,
+  /Smart App Control/i,
+  /アプリケーション制御ポリシー/,
+  /スマート\s*アプリ\s*コントロール/,
+];
+
+/**
+ * `reg query` 出力から VerifiedAndReputablePolicyState をパースする純粋関数
+ * @param {string} stdout
+ * @returns {{ code: number|null, state: 'off'|'on'|'evaluation'|'unknown', label: string }}
+ */
+function parseSacRegistryOutput(stdout) {
+  const text = String(stdout || '');
+  const match = text.match(/VerifiedAndReputablePolicyState\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)/i);
+  if (!match) {
+    return { code: null, state: 'unknown', label: '不明（未取得または未対応環境）' };
+  }
+  const rawVal = match[1];
+  const code = rawVal.toLowerCase().startsWith('0x') ? parseInt(rawVal, 16) : parseInt(rawVal, 10);
+  if (code === 0) return { code: 0, state: 'off', label: 'OFF（無効）' };
+  if (code === 1) return { code: 1, state: 'on', label: 'ON（強制適用中）' };
+  if (code === 2) return { code: 2, state: 'evaluation', label: '評価モード' };
+  return { code, state: 'unknown', label: `不明 (${code})` };
+}
+
+/**
+ * ログ・エラー文字列から Smart App Control ブロックを検知する純粋関数
+ * @param {string} text
+ * @returns {{ blocked: boolean, matched: string, reason: string, recommendation: string }}
+ */
+function detectSacBlockError(text) {
+  const str = String(text || '');
+  for (const re of SAC_BLOCK_PATTERNS) {
+    const m = str.match(re);
+    if (m) {
+      return {
+        blocked: true,
+        matched: m[0],
+        reason: `Windows の Smart App Control (SAC) により実行ファイル/ライブラリがブロックされました（検知: ${m[0]}）。`,
+        recommendation: 'SAC を無効化せず安全に利用するため、「省負荷・GPU / NPU」タブから「WSL 3 自動セットアップ」を実行し、WSL 3 モードへ切り替えてください。',
+      };
+    }
+  }
+  return { blocked: false, matched: '', reason: '', recommendation: '' };
+}
+
+/**
+ * `wslc --version` 出力からバージョン番号を抽出する純粋関数
+ * @param {string} stdout
+ * @returns {string}
+ */
+function parseWslcVersion(stdout) {
+  const m = String(stdout || '').match(/(\d+\.\d+\.\d+(?:\.\d+)?)/);
+  return m ? m[1] : '';
+}
+
+/**
+ * `wslc images --format json` 出力（JSON配列 / NDJSON / テキストフォールバック）から
+ * 対象イメージの存在を判定する純粋関数
+ * @param {string} stdout
+ * @param {string} targetImage
+ * @returns {boolean}
+ */
+function parseWslcImagesJson(stdout, targetImage) {
+  const text = String(stdout || '').trim();
+  if (!text || !targetImage) return false;
+
+  const targetLower = targetImage.toLowerCase();
+  const [targetRepo, targetTag = 'latest'] = targetLower.split(':');
+
+  const checkItem = (item) => {
+    if (!item || typeof item !== 'object') return false;
+    const repo = String(item.Repository || item.repository || item.Name || item.name || '').toLowerCase();
+    const tag = String(item.Tag || item.tag || '').toLowerCase();
+    if (repo === targetLower) return true;
+    if (repo === targetRepo && (!tag || tag === targetTag)) return true;
+    if (Array.isArray(item.RepoTags)) {
+      return item.RepoTags.some((rt) => String(rt || '').toLowerCase() === targetLower);
+    }
+    if (Array.isArray(item.Names)) {
+      return item.Names.some((n) => String(n || '').toLowerCase() === targetLower);
+    }
+    return false;
+  };
+
+  // JSON配列としてパース試行
+  try {
+    const parsed = JSON.parse(text);
+    if (Array.isArray(parsed)) return parsed.some(checkItem);
+    if (parsed && typeof parsed === 'object') return checkItem(parsed);
+  } catch {
+    // NDJSON として1行ずつパース試行
+    const lines = text.split(/\r?\n/);
+    let sawJson = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) continue;
+      sawJson = true;
+      try {
+        if (checkItem(JSON.parse(trimmed))) return true;
+      } catch {
+        // 無視
+      }
+    }
+    if (sawJson) return false;
+  }
+
+  // 最終テキストフォールバック
+  return text.toLowerCase().includes(targetLower);
+}
+
+/**
+ * wslc.exe（Microsoft公式署名済み）の実行パスを解決する
+ */
+function resolveWslcPath() {
+  if (process.platform !== 'win32') return null;
+  const standard = 'C:\\Program Files\\WSL\\wslc.exe';
+  if (fs.existsSync(standard)) return standard;
+  const alias = 'C:\\Program Files\\WSL\\container.exe';
+  if (fs.existsSync(alias)) return alias;
+  return null;
+}
+
+function querySacState() {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') {
+      resolve({ code: null, state: 'unknown', label: 'Windows以外の環境' });
+      return;
+    }
+    const regExe = fs.existsSync('C:\\Windows\\System32\\reg.exe')
+      ? 'C:\\Windows\\System32\\reg.exe'
+      : 'reg.exe';
+    execFile(
+      regExe,
+      ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\CI\\Policy', '/v', 'VerifiedAndReputablePolicyState'],
+      { timeout: 5000, windowsHide: true },
+      (err, stdout) => {
+        if (err && !stdout) {
+          resolve({ code: null, state: 'unknown', label: '取得不可' });
+          return;
+        }
+        resolve(parseSacRegistryOutput(stdout));
+      }
+    );
+  });
+}
+
+function queryWslcStatus(wslcPath, imageName) {
+  return new Promise((resolve) => {
+    if (!wslcPath) {
+      resolve({
+        available: false,
+        wslcPath: null,
+        version: '',
+        imageName,
+        imageBuilt: false,
+      });
+      return;
+    }
+
+    execFile(wslcPath, ['--version'], { timeout: 6000, windowsHide: true }, (verErr, verOut) => {
+      if (verErr && !verOut) {
+        resolve({
+          available: false,
+          wslcPath,
+          version: '',
+          imageName,
+          imageBuilt: false,
+        });
+        return;
+      }
+      const version = parseWslcVersion(verOut);
+      execFile(
+        wslcPath,
+        ['images', '--format', 'json'],
+        { timeout: 8000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+        (imgErr, imgOut) => {
+          const imageBuilt = !imgErr && parseWslcImagesJson(imgOut, imageName);
+          resolve({
+            available: true,
+            wslcPath,
+            version,
+            imageName,
+            imageBuilt,
+          });
+        }
+      );
+    });
+  });
+}
+
+/**
+ * Windows SAC 状態と WSL 3 (wslc.exe) 環境のキャッシュ付き診断クラス
+ */
+class SacDetector {
+  constructor() {
+    this._cache = null;
+    this._cachedAt = 0;
+  }
+
+  getCached() {
+    return this._cache;
+  }
+
+  resolveWslcPath() {
+    return resolveWslcPath();
+  }
+
+  async detect({ imageName = 'onecom-irodori:latest', force = false } = {}) {
+    const ttlMs = 30 * 1000;
+    if (!force && this._cache && this._cache.wsl3.imageName === imageName && Date.now() - this._cachedAt < ttlMs) {
+      return this._cache;
+    }
+
+    const wslcPath = resolveWslcPath();
+    const [sac, wsl3] = await Promise.all([
+      querySacState(),
+      queryWslcStatus(wslcPath, imageName),
+    ]);
+
+    const result = {
+      sac,
+      wsl3,
+      recommendWsl3: sac.state === 'on' || sac.state === 'evaluation',
+      detectedAt: new Date().toISOString(),
+    };
+    this._cache = result;
+    this._cachedAt = Date.now();
+    return result;
+  }
+}
+
+module.exports = {
+  SacDetector,
+  resolveWslcPath,
+  parseSacRegistryOutput,
+  detectSacBlockError,
+  parseWslcVersion,
+  parseWslcImagesJson,
+};

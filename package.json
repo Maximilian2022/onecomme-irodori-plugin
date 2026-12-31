@@ -1,0 +1,23 @@
+{
+  "name": "onecom-irodori",
+  "version": "1.0.0",
+  "description": "わんコメ用 Irodori-TTS ボイスクローン読み上げプラグイン（自動起動停止・省負荷・YouTube声抽出対応）",
+  "main": "plugin.js",
+  "scripts": {
+    "start": "node plugin.js --standalone",
+    "check": "node --check plugin.js src/utils.js src/config.js src/hardware-detector.js src/sac-detector.js src/wsl3-setup.js src/server-manager.js src/tts-client.js src/audio-player.js src/youtube-extractor.js src/web-server.js ui/app.js",
+    "test": "node tests/verify.mjs"
+  },
+  "keywords": [
+    "onecomme",
+    "irodori-tts",
+    "tts",
+    "voice-clone",
+    "plugin"
+  ],
+  "license": "MIT",
+  "dependencies": {},
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

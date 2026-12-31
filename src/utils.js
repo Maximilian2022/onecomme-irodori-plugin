@@ -1,0 +1,200 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+// Windowsで使用できない予約デバイス名
+const WINDOWS_RESERVED_NAMES = new Set([
+  'CON', 'PRN', 'AUX', 'NUL',
+  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+]);
+
+/**
+ * ボイスIDを安全なファイルベース名に正規化する（パストラバーサル防止）
+ * @param {string} name
+ * @returns {string}
+ */
+function sanitizeVoiceId(name) {
+  let raw = String(name || '').trim();
+  // パス区切り以降のみ取り出す
+  raw = path.basename(raw.replace(/\\/g, '/'));
+  // 拡張子が付いていれば除去
+  raw = raw.replace(/\.(wav|flac|mp3|m4a|ogg|opus|aac|webm|pt|pth|safetensors)$/i, '');
+  // 制御文字・禁止記号をアンダースコアへ置換
+  raw = raw.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+  // 空白をアンダースコアへ
+  raw = raw.replace(/\s+/g, '_');
+  // 許可文字（英数字・日本語・ハイフン・アンダースコア）のみ残す
+  raw = raw.replace(/[^\p{L}\p{N}_\-]/gu, '_');
+  // 連続アンダースコア圧縮と先頭・末尾トリム
+  raw = raw.replace(/_+/g, '_').replace(/^[._\-]+|[._\-]+$/g, '');
+
+  if (raw.length > 64) {
+    raw = raw.slice(0, 64).replace(/[._\-]+$/g, '');
+  }
+  if (!raw || raw.toLowerCase() === 'none') {
+    return `voice_${Date.now()}`;
+  }
+  if (WINDOWS_RESERVED_NAMES.has(raw.toUpperCase())) {
+    return `v_${raw}`;
+  }
+  return raw;
+}
+
+/**
+ * "MM:SS" / "HH:MM:SS" / "90" 形式の時刻文字列を秒数に変換する
+ * @param {string|number} input
+ * @returns {number|null}
+ */
+function parseTimeToSeconds(input) {
+  if (typeof input === 'number') {
+    return Number.isFinite(input) && input >= 0 ? input : null;
+  }
+  const str = String(input || '').trim();
+  if (!str) return 0;
+  if (/^\d+(\.\d+)?$/.test(str)) {
+    const val = Number(str);
+    return Number.isFinite(val) && val >= 0 ? val : null;
+  }
+  const parts = str.split(':').map((p) => p.trim());
+  if (parts.length < 2 || parts.length > 3) return null;
+  if (!parts.every((p) => /^\d+(\.\d+)?$/.test(p))) return null;
+  let total = 0;
+  for (const part of parts) {
+    total = total * 60 + Number(part);
+  }
+  return Number.isFinite(total) && total >= 0 ? total : null;
+}
+
+/**
+ * ディレクトリを再帰的に作成する
+ * @param {string} dirPath
+ */
+function ensureDir(dirPath) {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+}
+
+/**
+ * ファイルを安全に削除する（存在しなくても例外にしない）
+ * @param {string} filePath
+ */
+function safeUnlink(filePath) {
+  try {
+    if (filePath && fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // 削除失敗は無視（ロック中など）
+  }
+}
+
+/**
+ * 深いオブジェクトマージ（プレーンオブジェクトのみ再帰）
+ * @param {Object} target
+ * @param {Object} source
+ * @returns {Object}
+ */
+function deepMerge(target, source) {
+  const result = { ...target };
+  if (!source || typeof source !== 'object' || Array.isArray(source)) {
+    return result;
+  }
+  for (const key of Object.keys(source)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    const sv = source[key];
+    const tv = result[key];
+    if (sv && typeof sv === 'object' && !Array.isArray(sv) && tv && typeof tv === 'object' && !Array.isArray(tv)) {
+      result[key] = deepMerge(tv, sv);
+    } else if (sv !== undefined) {
+      result[key] = sv;
+    }
+  }
+  return result;
+}
+
+/**
+ * 値を指定範囲に収める
+ */
+function clampNumber(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+/**
+ * 最新N件のログをメモリに保持しつつコンソールへ出力するリングロガー
+ */
+class RingLogger {
+  constructor(maxEntries = 200, prefix = '[onecom-irodori]') {
+    this.maxEntries = maxEntries;
+    this.prefix = prefix;
+    this.entries = [];
+  }
+
+  _push(level, args) {
+    const message = args
+      .map((a) => {
+        if (a instanceof Error) return a.stack || a.message;
+        if (typeof a === 'object') {
+          try {
+            return JSON.stringify(a);
+          } catch {
+            return String(a);
+          }
+        }
+        return String(a);
+      })
+      .join(' ');
+    const entry = {
+      time: new Date().toISOString(),
+      level,
+      message,
+    };
+    this.entries.push(entry);
+    if (this.entries.length > this.maxEntries) {
+      this.entries.splice(0, this.entries.length - this.maxEntries);
+    }
+    const line = `${this.prefix} [${level.toUpperCase()}] ${message}`;
+    if (level === 'error') {
+      console.error(line);
+    } else if (level === 'warn') {
+      console.warn(line);
+    } else {
+      console.info(line);
+    }
+  }
+
+  info(...args) {
+    this._push('info', args);
+  }
+
+  warn(...args) {
+    this._push('warn', args);
+  }
+
+  error(...args) {
+    this._push('error', args);
+  }
+
+  getEntries(limit = 200) {
+    const n = Math.max(1, Math.min(this.maxEntries, Number(limit) || 200));
+    return this.entries.slice(-n);
+  }
+
+  clear() {
+    this.entries = [];
+  }
+}
+
+module.exports = {
+  sanitizeVoiceId,
+  parseTimeToSeconds,
+  ensureDir,
+  safeUnlink,
+  deepMerge,
+  clampNumber,
+  RingLogger,
+};

@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>onecom-irodori OBS 音声プレイヤー</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      overflow: hidden;
+      font-family: system-ui, sans-serif;
+    }
+    #debug {
+      display: none;
+      position: fixed;
+      left: 8px;
+      top: 8px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.8);
+      color: #e2e8f0;
+      font-size: 12px;
+    }
+    body.show-debug #debug { display: block; }
+  </style>
+</head>
+<body>
+  <div id="debug">接続待機中...</div>
+  <script>
+    const params = new URLSearchParams(location.search);
+    if (params.get('debug') === '1') {
+      document.body.classList.add('show-debug');
+    }
+    const debugEl = document.getElementById('debug');
+    const setDebug = (msg) => { debugEl.textContent = msg; };
+
+    const queue = [];
+    let playing = false;
+    let currentAudio = null;
+
+    function base64ToBlobUrl(b64, contentType) {
+      const binary = atob(b64);
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+      return URL.createObjectURL(new Blob([bytes], { type: contentType || 'audio/wav' }));
+    }
+
+    async function drain() {
+      if (playing) return;
+      playing = true;
+      try {
+        while (queue.length > 0) {
+          const item = queue.shift();
+          setDebug(`再生中: ${item.text}`);
+          const url = base64ToBlobUrl(item.audioBase64, item.contentType);
+          await new Promise((resolve) => {
+            const audio = new Audio(url);
+            currentAudio = audio;
+            audio.volume = Math.max(0, Math.min(1, Number(item.volume ?? 0.85)));
+            const done = () => {
+              URL.revokeObjectURL(url);
+              if (currentAudio === audio) currentAudio = null;
+              resolve();
+            };
+            audio.onended = done;
+            audio.onerror = done;
+            audio.play().catch(done);
+          });
+        }
+        setDebug('待機中（接続済み）');
+      } finally {
+        playing = false;
+      }
+    }
+
+    function connect() {
+      const es = new EventSource('/api/player/events');
+      es.addEventListener('ready', () => setDebug('待機中（接続済み）'));
+      es.addEventListener('audio', (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          queue.push(data);
+          drain();
+        } catch {}
+      });
+      es.addEventListener('clear', () => {
+        queue.length = 0;
+        if (currentAudio) {
+          try { currentAudio.pause(); } catch {}
+          currentAudio = null;
+        }
+        setDebug('キュークリア済み');
+      });
+      es.onerror = () => {
+        setDebug('再接続中...');
+      };
+    }
+
+    connect();
+  </script>
+</body>
+</html>
