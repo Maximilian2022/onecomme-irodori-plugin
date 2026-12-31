@@ -10,9 +10,12 @@ const { ServerManager } = require('./src/server-manager');
 const { TtsClient } = require('./src/tts-client');
 const { AudioPlayer } = require('./src/audio-player');
 const { YoutubeExtractor } = require('./src/youtube-extractor');
-const { Updater } = require('./src/updater');
+const { Updater, disarmOldBackups } = require('./src/updater');
 const { WebServer } = require('./src/web-server');
 const { version } = require('./package.json');
+
+// わんコメが退避側の plugin.js を読み込む前に片付ける（v1.1.1 以前からの更新直後のみ）
+disarmOldBackups(__dirname);
 
 // ランタイムインスタンス保持
 let runtime = null;

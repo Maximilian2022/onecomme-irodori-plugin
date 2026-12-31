@@ -1,6 +1,6 @@
 {
   "name": "onecom-irodori",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "わんコメ用 Irodori-TTS ボイスクローン読み上げプラグイン（自動起動停止・省負荷・YouTube声抽出対応）",
   "main": "plugin.js",
   "scripts": {

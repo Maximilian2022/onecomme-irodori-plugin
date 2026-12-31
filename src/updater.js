@@ -18,6 +18,54 @@ const MANAGED_ENTRIES = [
   'README.md', 'setup.bat', 'install-to-onecomme.bat', 'package.json', 'plugin.js',
 ];
 
+// わんコメは plugins 以下のすべての階層から plugin.js を探して起動する。
+// 退避した版まで起動されないよう、runtime/update の中では必ず別名で置く
+const storedName = (entry) => (entry === 'plugin.js' ? 'plugin.js.bak' : entry);
+
+/**
+ * v1.1.1 以前の更新機能が plugin.js のまま残した版を、起動されない形へ直す。
+ * わんコメが退避側を読み込む前に終えるため、plugin.js の先頭から同期で呼ぶ
+ */
+function disarmOldBackups(pluginDir) {
+  const workDir = path.join(pluginDir, 'runtime', 'update');
+  const found = [];
+  for (const name of ['backup', 'previous', 'staging']) {
+    const dir = path.join(workDir, name);
+    try {
+      if (!fs.existsSync(path.join(dir, 'plugin.js'))) continue;
+      fs.renameSync(path.join(dir, 'plugin.js'), path.join(dir, storedName('plugin.js')));
+      found.push(dir);
+    } catch {
+      // 使用中なら次回の起動で直す
+    }
+  }
+  try {
+    // 退避側が起動していた間に登録された声を引き継ぐ
+    for (const dir of found) {
+      const voices = path.join(dir, 'voices');
+      if (!fs.existsSync(voices)) continue;
+      ensureDir(path.join(pluginDir, 'voices'));
+      for (const file of fs.readdirSync(voices)) {
+        const dest = path.join(pluginDir, 'voices', file);
+        if (!fs.existsSync(dest)) fs.copyFileSync(path.join(voices, file), dest);
+      }
+    }
+    const usable = found.find((dir) => path.basename(dir) !== 'staging'
+      && MANAGED_ENTRIES.every((e) => fs.existsSync(path.join(dir, storedName(e)))));
+    if (usable) {
+      for (const entry of fs.readdirSync(usable)) {
+        if (!MANAGED_ENTRIES.map(storedName).includes(entry)) fs.rmSync(path.join(usable, entry), { recursive: true, force: true });
+      }
+      const target = path.join(workDir, 'rollback');
+      fs.rmSync(target, { recursive: true, force: true });
+      fs.renameSync(usable, target);
+    }
+    for (const dir of found) fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // 別名にはできているので、起動には影響しない
+  }
+}
+
 /** a が b より新しければ正、古ければ負。v1.2.3 形式以外は null */
 function compareVersions(a, b) {
   const parse = (v) => (String(v || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/) || []).slice(1).map(Number);
@@ -66,7 +114,7 @@ function readZip(zip) {
 
 /**
  * GitHub Releases を確認し、ユーザーの操作でプラグイン本体だけを入れ替えるクラス。
- * 自動では適用しない。1つ前の版は runtime/update/previous に残す
+ * 自動では適用しない。1つ前の版は runtime/update/rollback に残す
  */
 class Updater {
   constructor({ pluginDir, logger, fetchImpl = fetch }) {
@@ -74,7 +122,7 @@ class Updater {
     this.logger = logger;
     this.fetch = fetchImpl;
     this.workDir = path.join(pluginDir, 'runtime', 'update');
-    this.previousDir = path.join(this.workDir, 'previous');
+    this.previousDir = path.join(this.workDir, 'rollback');
     this.runningVersion = this._readVersion(pluginDir);
     this.latest = null;
     this.checkedAt = null;
@@ -177,11 +225,11 @@ class Updater {
         if (!name.startsWith(ZIP_ROOT)) continue;
         const rel = name.slice(ZIP_ROOT.length);
         if (!MANAGED_ENTRIES.includes(rel.split('/')[0])) continue;
-        const dest = path.join(staging, rel);
+        const dest = path.join(staging, storedName(rel));
         ensureDir(path.dirname(dest));
         fs.writeFileSync(dest, data);
       }
-      const missing = MANAGED_ENTRIES.filter((e) => !fs.existsSync(path.join(staging, e)));
+      const missing = MANAGED_ENTRIES.filter((e) => !fs.existsSync(path.join(staging, storedName(e))));
       if (missing.length > 0) throw new Error(`配布 ZIP に必要なファイルがありません: ${missing.join(', ')}`);
       if (this._readVersion(staging) !== latest.version) throw new Error('配布 ZIP の版がリリースと一致しません。');
 
@@ -220,19 +268,19 @@ class Updater {
         const step = { entry, saved: false, placed: false };
         done.push(step);
         if (fs.existsSync(current)) {
-          fs.renameSync(current, path.join(backup, entry));
+          fs.renameSync(current, path.join(backup, storedName(entry)));
           step.saved = true;
         }
-        if (fs.existsSync(path.join(staging, entry))) {
-          fs.renameSync(path.join(staging, entry), current);
+        if (fs.existsSync(path.join(staging, storedName(entry)))) {
+          fs.renameSync(path.join(staging, storedName(entry)), current);
           step.placed = true;
         }
       }
     } catch (err) {
       for (const { entry, saved, placed } of done.reverse()) {
         const current = path.join(this.pluginDir, entry);
-        if (placed) fs.renameSync(current, path.join(staging, entry));
-        if (saved) fs.renameSync(path.join(backup, entry), current);
+        if (placed) fs.renameSync(current, path.join(staging, storedName(entry)));
+        if (saved) fs.renameSync(path.join(backup, storedName(entry)), current);
       }
       throw new Error(`ファイルを入れ替えられなかったため、元の版に戻しました: ${err.message}`);
     }
@@ -242,4 +290,4 @@ class Updater {
   }
 }
 
-module.exports = { Updater, readZip, compareVersions, MANAGED_ENTRIES };
+module.exports = { Updater, disarmOldBackups, readZip, compareVersions, MANAGED_ENTRIES };

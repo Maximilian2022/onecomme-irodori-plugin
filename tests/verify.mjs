@@ -23,7 +23,7 @@ const {
 const { ServerManager } = require('../src/server-manager.js');
 const { TtsClient, splitForPlayback, preprocessText } = require('../src/tts-client.js');
 const { Wsl3SetupManager } = require('../src/wsl3-setup.js');
-const { Updater, readZip, compareVersions, MANAGED_ENTRIES } = require('../src/updater.js');
+const { Updater, disarmOldBackups, readZip, compareVersions, MANAGED_ENTRIES } = require('../src/updater.js');
 const { AudioPlayer, prepareWav } = require('../src/audio-player.js');
 const { YoutubeExtractor, isValidYoutubeUrl } = require('../src/youtube-extractor.js');
 const { WebServer } = require('../src/web-server.js');
@@ -650,10 +650,32 @@ try {
     assert.equal(read('src/a.txt'), '1.10.0');
     assert.equal(fs.existsSync(path.join(dir, 'src/old.txt')), false);
     assert.equal(read('state.json') + read('voices/me.wav'), 'keepkeep');
+    // わんコメは全階層の plugin.js を起動するため、本体の1つだけでなければならない
+    const pluginFiles = () => fs.readdirSync(dir, { recursive: true }).map(String).filter((f) => path.basename(f) === 'plugin.js');
+    assert.deepEqual(pluginFiles(), ['plugin.js']);
 
     const back = await up.rollback();
     assert.equal(back.installed, '1.0.0');
     assert.equal(back.previous, '1.10.0');
+    assert.deepEqual(pluginFiles(), ['plugin.js']);
+    assert.equal(read('plugin.js'), '1.0.0');
+
+    // v1.1.1 以前が残した退避を無害化し、復元と、退避側に登録された声は残す
+    const old = path.join(dir, 'runtime/update/previous');
+    for (const [name, text] of Object.entries({ ...tree('0.9.0'), 'state.json': 'old', 'voices/new.wav': 'new', 'voices/me.wav': 'old' })) {
+      fs.mkdirSync(path.dirname(path.join(old, name)), { recursive: true });
+      fs.writeFileSync(path.join(old, name), text);
+    }
+    assert.equal(pluginFiles().length, 2);
+    disarmOldBackups(dir);
+    disarmOldBackups(dir);
+    assert.deepEqual(pluginFiles(), ['plugin.js']);
+    assert.equal(fs.existsSync(old), false);
+    assert.equal(read('voices/new.wav') + read('voices/me.wav') + read('state.json'), 'newkeepkeep');
+    assert.equal(up.getStatus().previous, '0.9.0');
+    await up.rollback();
+    assert.equal(read('plugin.js') + read('src/a.txt'), '0.9.00.9.0');
+    await up.rollback();
     assert.ok(fs.existsSync(path.join(dir, 'src/old.txt')));
 
     assert.ok(compareVersions('v1.10.0', '1.9.9') > 0);
