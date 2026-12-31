@@ -6,6 +6,7 @@ if "%TARGET%"=="" (
     pause
     exit /b 1
 )
+shift
 if not exist "%TARGET%" (
     echo [ERROR] Script not found: "%TARGET%"
     pause
@@ -61,7 +62,7 @@ pause
 exit /b 1
 
 :run_target
-"%PWSH%" -NoProfile -ExecutionPolicy Bypass -File "%TARGET%"
+"%PWSH%" -NoProfile -ExecutionPolicy Bypass -File "%TARGET%" %1 %2 %3 %4 %5 %6 %7 %8 %9
 set "EXITCODE=%ERRORLEVEL%"
 echo.
 if %EXITCODE% NEQ 0 (
