@@ -1,4 +1,5 @@
-﻿# onecom-irodori 初心者向け自動セットアップスクリプト
+﻿#Requires -Version 7.0
+# onecom-irodori 初心者向け自動セットアップスクリプト
 # - uv チェック・導入案内
 # - Aratako/Irodori-TTS-Server (Python 3.12 + CUDA 12.8 / CPU)
 # - nyosegawa/speech.cpp (Windows x64 Vulkan 単一バイナリ: iGPU / dGPU / CPU超軽量推論用)
@@ -144,13 +145,40 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "  OK: YouTube 音声抽出・BGM除去環境の準備完了" -ForegroundColor Green
 }
 
-# ffmpeg チェック
+# ffmpeg チェック（無ければ runtime\bin へ自動導入を試行）
 Write-Host ""
+$RuntimeBinDir = Join-Path $RuntimeDir 'bin'
+$localFfmpeg = Join-Path $RuntimeBinDir 'ffmpeg.exe'
 $ff = Get-Command ffmpeg -ErrorAction SilentlyContinue
 if ($ff) {
     Write-Host "ffmpeg 確認 OK: $($ff.Source)" -ForegroundColor Green
+} elseif (Test-Path $localFfmpeg) {
+    Write-Host "ffmpeg 確認 OK (ローカル): $localFfmpeg" -ForegroundColor Green
 } else {
-    Write-Host "注意: ffmpeg が PATH に見つかりません。YouTube抽出や音声変換を使う場合は ffmpeg を導入してください（例: winget install Gyan.FFmpeg）。" -ForegroundColor DarkYellow
+    Write-Progress -Activity "onecom-irodori セットアップ" -Status "ffmpeg を自動ダウンロード中..." -PercentComplete 95
+    Write-Host "ffmpeg が見つからないため、runtime\bin へ自動導入します..." -ForegroundColor Yellow
+    try {
+        New-Item -ItemType Directory -Force -Path $RuntimeBinDir | Out-Null
+        $ffZip = Join-Path $RuntimeDir 'ffmpeg-essentials.zip'
+        $ffTmp = Join-Path $RuntimeDir 'ffmpeg-tmp'
+        Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $ffZip
+        if (Test-Path $ffTmp) { Remove-Item -Recurse -Force $ffTmp }
+        Expand-Archive -Path $ffZip -DestinationPath $ffTmp -Force
+        $foundFf = Get-ChildItem -Path $ffTmp -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
+        $foundProbe = Get-ChildItem -Path $ffTmp -Recurse -Filter 'ffprobe.exe' | Select-Object -First 1
+        if ($foundFf) {
+            Copy-Item -Path $foundFf.FullName -Destination (Join-Path $RuntimeBinDir 'ffmpeg.exe') -Force
+            if ($foundProbe) {
+                Copy-Item -Path $foundProbe.FullName -Destination (Join-Path $RuntimeBinDir 'ffprobe.exe') -Force
+            }
+            Write-Host "  OK: ffmpeg を導入しました ($localFfmpeg)" -ForegroundColor Green
+        } else {
+            Write-Host "  警告: アーカイブ内に ffmpeg.exe が見つかりませんでした。" -ForegroundColor DarkYellow
+        }
+        Remove-Item -Recurse -Force $ffTmp, $ffZip -ErrorAction SilentlyContinue
+    } catch {
+        Write-Host "  警告: ffmpeg の自動導入に失敗しました（YouTube抽出を使わない場合は問題ありません）: $($_.Exception.Message)" -ForegroundColor DarkYellow
+    }
 }
 
 Write-Progress -Activity "onecom-irodori セットアップ" -Status "完了！" -PercentComplete 100 -Completed

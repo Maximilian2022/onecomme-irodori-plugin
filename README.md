@@ -32,7 +32,9 @@
 
 ## かんたん導入手順（初回のみ）
 
-### 方法A：WSL 3 モード（SAC完全対応・おすすめ / `.bat` 不要）
+> **まっさらな Windows PC でもそのまま実行できます**：`setup.bat` / `install-to-onecomme.bat` は **PowerShell 7 (`pwsh`)** 前提で動作し、未導入の場合は `winget` または Microsoft 公式 MSI インストーラーから自動インストールします（`setup.ps1` では `uv` や `ffmpeg` も未導入時に自動導入します）。
+
+### 方法A：WSL 3 モード（SAC完全対応・おすすめ）
 1. **`install-to-onecomme.bat` をダブルクリック**してわんコメへ登録します（手動で `%APPDATA%\onecomme\plugins\onecom-irodori` へ配置・リンクしてもOK）。
 2. わんコメを起動し、**「…」→「連携」→「プラグイン」→「再読み込み」** で **「Irodori ボイスクローン読み上げ」** を **ON** にします。
 3. **http://127.0.0.1:18765/** を開き、**「⚡ 省負荷・GPU / NPU」タブ → 「🚀 WSL 3 環境を自動セットアップ（SAC安全）」** をクリックします。

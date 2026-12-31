@@ -5,7 +5,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { safeUnlink } = require('./utils');
+const { safeUnlink, resolvePowerShellExe } = require('./utils');
 
 /**
  * 2段パイプライン（先読み並列合成＋常駐再生ワーカー＋OBSブラウザソースSSE配信）と
@@ -262,9 +262,7 @@ class AudioPlayer {
       return null;
     }
 
-    const psExe = fs.existsSync('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
-      ? 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
-      : 'powershell.exe';
+    const psExe = resolvePowerShellExe();
 
     // Mark of the Web 付き .ps1 の SAC/実行ポリシー干渉リスクを軽減するため -EncodedCommand で実行
     let psArgs;

@@ -189,6 +189,30 @@ class RingLogger {
   }
 }
 
+/**
+ * PowerShell 実行ファイルを解決する（PowerShell 7 `pwsh.exe` を優先し、無ければ Windows PowerShell 5.1 へフォールバック）
+ * @returns {string}
+ */
+function resolvePowerShellExe() {
+  if (process.platform !== 'win32') return 'pwsh';
+  const candidates = [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'PowerShell', '7', 'pwsh.exe'),
+    'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'PowerShell', '7', 'pwsh.exe'),
+  ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  const pathDirs = String(process.env.PATH || '').split(path.delimiter);
+  for (const dir of pathDirs) {
+    if (!dir) continue;
+    const exe = path.join(dir, 'pwsh.exe');
+    if (fs.existsSync(exe)) return exe;
+  }
+  const ps5 = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+  return fs.existsSync(ps5) ? ps5 : 'powershell.exe';
+}
+
 module.exports = {
   sanitizeVoiceId,
   parseTimeToSeconds,
@@ -196,5 +220,6 @@ module.exports = {
   safeUnlink,
   deepMerge,
   clampNumber,
+  resolvePowerShellExe,
   RingLogger,
 };

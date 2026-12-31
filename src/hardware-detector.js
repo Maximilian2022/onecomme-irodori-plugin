@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const { execFile } = require('child_process');
+const { resolvePowerShellExe } = require('./utils');
 
 /**
  * GPU名とベンダー名から dGPU / iGPU を分類する純粋関数
@@ -183,7 +184,7 @@ function queryWindowsHardware() {
     ].join('; ');
 
     execFile(
-      'powershell.exe',
+      resolvePowerShellExe(),
       ['-NoProfile', '-NonInteractive', '-Command', psScript],
       { timeout: 8000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout) => {
