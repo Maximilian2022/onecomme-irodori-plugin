@@ -32,6 +32,8 @@
 
 ## かんたん導入手順（初回のみ・1ステップ完結！）
 
+> **配布 ZIP のダウンロード**：[GitHub Releases 最新版](https://github.com/Maximilian2022/onecomme-irodori-plugin/releases/latest) から `onecomme-irodori-plugin-v*.zip` をダウンロードして展開してください。
+>
 > **まっさらな Windows PC でもそのまま実行できます**：`install-to-onecomme.bat` は **PowerShell 7 (`pwsh`)** 前提で動作し、未導入の場合は `winget` または Microsoft 公式 MSI インストーラーから自動インストールします（`setup.ps1` では `uv` や `ffmpeg` も未導入時に自動導入します）。
 
 1. **`install-to-onecomme.bat` をダブルクリック**するだけです！

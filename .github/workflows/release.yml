@@ -1,0 +1,134 @@
+name: Build Release ZIP & Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'リリースするタグ名（例: v1.0.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: リポジトリをチェックアウト
+        uses: actions/checkout@v4
+
+      - name: Node.js をセットアップ
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 構文チェックと自動テストを実行
+        run: |
+          npm run check
+          npm test
+
+      - name: バージョンタグを確定
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=onecomme-irodori-plugin-${TAG}.zip" >> "$GITHUB_OUTPUT"
+
+      - name: 配布用ステージング作成と .bat / .ps1 改行コード・ASCII検証
+        run: |
+          STAGE="dist/onecom-irodori"
+          rm -rf dist
+          mkdir -p "${STAGE}/voices"
+
+          cp plugin.js package.json README.md install-to-onecomme.bat setup.bat "${STAGE}/"
+          cp -r src ui scripts docker "${STAGE}/"
+          cp voices/.gitkeep "${STAGE}/voices/"
+          find "${STAGE}" -type d -name '__pycache__' -exec rm -rf {} +
+
+          # Windows環境での文字化け・改行崩れを防止（全 .bat/.cmd/.ps1 を CRLF 正規化 & .bat は純粋ASCII強制）
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            function walk(dir) {
+              const out = [];
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) out.push(...walk(full));
+                else out.push(full);
+              }
+              return out;
+            }
+            for (const file of walk("dist/onecom-irodori")) {
+              const ext = path.extname(file).toLowerCase();
+              if (![".bat", ".cmd", ".ps1"].includes(ext)) continue;
+              const raw = fs.readFileSync(file, "utf8").replace(/\r?\n/g, "\r\n");
+              fs.writeFileSync(file, raw, ext === ".ps1" ? "utf8" : "ascii");
+              const buf = fs.readFileSync(file);
+              if (ext === ".bat" || ext === ".cmd") {
+                const nonAscii = [...buf].filter((b) => b > 127).length;
+                if (nonAscii > 0) {
+                  throw new Error(`非ASCII文字が .bat/.cmd に含まれています: ${file} (${nonAscii} bytes)`);
+                }
+              }
+              const lfOnly = buf.toString("latin1").replace(/\r\n/g, "").includes("\n");
+              if (lfOnly) {
+                throw new Error(`LF単体改行が残っています: ${file}`);
+              }
+              console.log(`OK CRLF: ${file}`);
+            }
+          '
+
+      - name: 配布用 ZIP と SHA256SUMS を生成
+        run: |
+          cd dist
+          zip -r "${{ steps.meta.outputs.zip_name }}" onecom-irodori
+          sha256sum "${{ steps.meta.outputs.zip_name }}" > SHA256SUMS.txt
+          ls -lh "${{ steps.meta.outputs.zip_name }}" SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: GitHub Release を作成・アセットを添付
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ZIP_PATH="dist/${{ steps.meta.outputs.zip_name }}"
+          SUM_PATH="dist/SHA256SUMS.txt"
+
+          cat <<EOF > dist/RELEASE_NOTES.md
+          ## onecomme-irodori-plugin ${TAG}
+
+          わんコメ（OneComme）のコメント読み上げを **Irodori-TTS（ボイスクローン）** で行うプラグインの配布パッケージです。
+
+          ### かんたん導入手順（初回のみ）
+          1. 下の **\`${{ steps.meta.outputs.zip_name }}\`** をダウンロードして、好きな場所へ **展開（解凍）** します。
+          2. 展開したフォルダ内の **\`install-to-onecomme.bat\`** をダブルクリックします。
+             - PowerShell 7 未導入時は自動インストールされます（\`winget\` 無し環境でも公式 MSI から自動導入）。
+             - わんコメのプラグインフォルダへ実フォルダ配置され、環境診断（SAC / WSL 3 / ネイティブ）のあと、そのままセットアップを実行できます。
+          3. わんコメを起動し、**「…」→「連携」→「プラグイン」→「再読み込み」** で **「Irodori ボイスクローン読み上げ」** を **ON** にします。
+          4. **\`http://127.0.0.1:18765/\`** を開いて、自分の声の登録・テスト読み上げを行えます。
+
+          ### 主な機能
+          - **Windows SAC（Smart App Control）対策**：WSL 3（\`wslc.exe\`）コンテナモードで Docker 不要・SAC を切らずに動作
+          - **dGPU / iGPU / NPU（実験的）選択**：重いゲーム＋OBS配信中でも負荷を分散可能
+          - **1秒以内レスポンス最適化**：\`Irodori-TTS-v5-Small-MF\` ＋ \`Semantic-DACVAE-Japanese-32dim-Fast-Decoder\`、起動時ウォームアップ、先読み並列合成、\`.voice.gguf\` キャッシュ、レイテンシ計測表示
+          - **3通りの声登録**：音声ファイル D&D / マイク録音 / YouTube URL からの BGM・雑音 AI 除去自動登録
+          - **2つの連携モード**：プラグイン完結モード（PC / OBSブラウザソース） & わんコメ v9 OpenAI TTS 連携モード
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ZIP_PATH}" "${SUM_PATH}" --clobber
+            gh release edit "${TAG}" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "${TAG}" "${ZIP_PATH}" "${SUM_PATH}" \
+              --title "onecomme-irodori-plugin ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi
