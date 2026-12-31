@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 # わんコメ プラグイン登録＆ワンストップセットアップスクリプト（onecom-irodori）
 # ※ Node.js の fs.readdirSync(..., { withFileTypes: true }) はジャンクションで
 #    isDirectory() が false を返すため、わんコメに確実に認識させるには実フォルダ配置が必須。
