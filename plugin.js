@@ -10,7 +10,9 @@ const { ServerManager } = require('./src/server-manager');
 const { TtsClient } = require('./src/tts-client');
 const { AudioPlayer } = require('./src/audio-player');
 const { YoutubeExtractor } = require('./src/youtube-extractor');
+const { Updater } = require('./src/updater');
 const { WebServer } = require('./src/web-server');
+const { version } = require('./package.json');
 
 // ランタイムインスタンス保持
 let runtime = null;
@@ -51,7 +53,7 @@ function registerExitHooks() {
 const plugin = {
   name: 'Irodori ボイスクローン読み上げ',
   uid: 'com.onecom.irodori-tts',
-  version: '1.0.0',
+  version,
   author: 'onecom-irodori',
   url: `http://127.0.0.1:${DEFAULT_CONFIG.webPort}/`,
   permissions: ['comments', 'filter.speech'],
@@ -109,6 +111,7 @@ const plugin = {
       sacDetector,
       logger,
     });
+    const updater = new Updater({ pluginDir, logger });
     const webServer = new WebServer({
       pluginDir,
       configManager,
@@ -119,6 +122,7 @@ const plugin = {
       hardwareDetector,
       sacDetector,
       wsl3SetupManager,
+      updater,
       logger,
     });
 
@@ -133,6 +137,7 @@ const plugin = {
       serverManager,
       audioPlayer,
       youtubeExtractor,
+      updater,
       webServer,
     };
 
@@ -158,6 +163,13 @@ const plugin = {
     } else {
       hardwareDetector.detectHardware({ speechExePath: serverManager.getSpeechExePath(cfg) }).catch(() => {});
       logger.info('autoStartServer が無効のため、TTSサーバーは手動起動待ちです。');
+    }
+
+    // 新しい版の確認だけを裏で行う（失敗しても通常どおり動作し、自動では適用しない）
+    if (cfg.checkUpdates) {
+      updater.check().then((s) => {
+        if (s.available) logger.info(`新しい版 ${s.latest} があります（現在 ${s.current}）。設定画面から更新できます。`);
+      });
     }
 
     logger.info(`プラグイン初期化完了 (dir=${pluginDir}, mode=${cfg.integrationMode}, device=${cfg.server.computeDevice})`);

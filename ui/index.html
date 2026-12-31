@@ -28,6 +28,7 @@
     </header>
 
     <div id="banner-alert" class="banner hidden"></div>
+    <div id="banner-update" class="banner hidden"><div class="banner-row"><span id="banner-update-text"></span><button class="btn btn-sm btn-primary" id="btn-jump-update">更新画面を開く</button></div></div>
 
     <div id="boot-progress-panel" class="boot-progress-panel hidden">
       <div class="boot-progress-head">
@@ -292,6 +293,10 @@
               <span>起動時にウォームアップ推論を行い、1通目から1秒以内レスポンスにする</span>
             </label>
             <label class="checkbox-row">
+              <input type="checkbox" id="cfg-split-playback" />
+              <span>長いコメントは句読点で区切り、できた部分から読み始める（iGPU / CPU 使用時）</span>
+            </label>
+            <label class="checkbox-row">
               <input type="checkbox" id="cfg-fallback" />
               <span>サーバー停止中・起動中はわんコメ標準の読み上げに一時退避する（OFF: 起動中のコメントは準備完了後に読み上げ）</span>
             </label>
@@ -489,6 +494,32 @@
 
       <!-- タブ4：ログ・診断 -->
       <section class="tab-panel" id="tab-logs">
+        <div class="card">
+          <div class="card-head">
+            <h2>🔄 更新とメンテナンス</h2>
+            <button class="btn btn-sm" id="btn-update-check">更新を確認</button>
+          </div>
+          <p id="update-state">確認中...</p>
+          <details id="update-notes-wrap" class="hidden">
+            <summary>更新内容</summary>
+            <pre id="update-notes" class="mini-log"></pre>
+          </details>
+          <div class="actions-row" style="flex-wrap:wrap;">
+            <button class="btn btn-primary hidden" id="btn-update-apply">今すぐ更新</button>
+            <button class="btn hidden" id="btn-update-rollback">1つ前の版に戻す</button>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="cfg-check-updates" />
+            <span>起動時に GitHub で新しい版を確認する（自動では適用しません）</span>
+          </label>
+          <hr />
+          <p class="muted small">読み上げ環境が壊れたときは、作り直しで直ることがあります。登録した声・設定・ダウンロード済みのモデルは残ります。</p>
+          <div class="actions-row" style="flex-wrap:wrap;">
+            <button class="btn" id="btn-rebuild-container">🧱 コンテナを作り直す</button>
+            <button class="btn" id="btn-rebuild-venv">🐍 Python 環境（venv）を作り直す</button>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <h2>セットアップ診断</h2>

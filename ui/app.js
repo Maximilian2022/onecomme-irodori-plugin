@@ -168,6 +168,10 @@ async function fetchStatus(populateForm = false) {
       banner.innerHTML = `<div class="banner-row"><span>⚠ 推論ランタイムが未セットアップです。「WSL 3 自動セットアップ」または setup.bat を実行してください。</span><button class="btn btn-sm btn-primary" id="btn-jump-wsl3">セットアップを開く</button></div>`;
       banner.classList.remove('hidden');
       $('btn-jump-wsl3')?.addEventListener('click', () => switchTab('performance'));
+    } else if (srv.activeBackend === 'wsl3' && data.sac?.wsl3?.imageOutdated) {
+      banner.innerHTML = '<div class="banner-row"><span>⬆ プラグインの更新に合わせて、WSL 3 コンテナイメージの作り直しが必要です。</span><button class="btn btn-sm btn-primary" id="btn-jump-wsl3">WSL 3 設定を開く</button></div>';
+      banner.classList.remove('hidden');
+      $('btn-jump-wsl3')?.addEventListener('click', () => switchTab('performance'));
     } else if (srv.fallbackUsed && srv.deviceReason) {
       banner.textContent = `ℹ ${srv.deviceReason}`;
       banner.classList.remove('hidden');
@@ -193,6 +197,8 @@ async function fetchStatus(populateForm = false) {
     renderHardware(data.hardware);
     renderSacInfo(data.sac);
     renderDiagnostics(srv.install, srv, data.sac);
+
+    renderUpdate(data.update);
 
     // 実行中の WSL 3 ビルドがあれば進捗UIを再アタッチ
     if (data.wsl3Setup && data.wsl3Setup.status === 'running' && !wsl3PollTimer) {
@@ -227,11 +233,13 @@ function renderSacInfo(sacInfo) {
   const w = sacInfo.wsl3 || {};
   const sacClass = s.state === 'on' ? 'hw-warn' : 'hw-ok';
   const wslClass = w.available ? 'hw-ok' : 'hw-warn';
-  const imgClass = w.imageBuilt ? 'hw-ok' : 'hw-warn';
+  const imgClass = w.imageBuilt && !w.imageOutdated ? 'hw-ok' : 'hw-warn';
+  const imgState = !w.imageBuilt ? '未構築' : `${w.imageOutdated ? '更新が必要' : '構築済み'} (${escapeHtml(w.imageName)})`;
+  const imgHint = !w.imageBuilt ? '下のボタンで自動セットアップ' : (w.imageOutdated ? '下のボタンで作り直してください' : 'すぐ起動できます');
   container.innerHTML = [
     `<div class="hw-item ${sacClass}"><strong>Smart App Control (SAC)</strong>${escapeHtml(s.label || '不明')}<br><span class="muted">${s.state === 'on' ? 'WSL 3 モード推奨' : '通常・WSL 3 両方利用可'}</span></div>`,
     `<div class="hw-item ${wslClass}"><strong>WSL 3 (wslc.exe)</strong>${w.available ? `利用可能 (${escapeHtml(w.version || 'OK')})` : '未導入'}<br><span class="muted">${w.available ? 'Docker不要でコンテナ起動可' : '「WSL 3 へアップデート」を実行'}</span></div>`,
-    `<div class="hw-item ${imgClass}"><strong>WSL 3 コンテナイメージ</strong>${w.imageBuilt ? `構築済み (${escapeHtml(w.imageName)})` : '未構築'}<br><span class="muted">${w.imageBuilt ? 'すぐ起動できます' : '下のボタンで自動セットアップ'}</span></div>`,
+    `<div class="hw-item ${imgClass}"><strong>WSL 3 コンテナイメージ</strong>${imgState}<br><span class="muted">${imgHint}</span></div>`,
   ].join('');
 }
 
@@ -372,7 +380,9 @@ function applyConfigToForm(cfg) {
   $('cfg-skip-url').checked = Boolean(cfg.skipEmptyOrUrlOnly);
   $('cfg-auto-start').checked = Boolean(cfg.autoStartServer);
   $('cfg-warmup').checked = cfg.warmupOnStart !== false;
+  $('cfg-check-updates').checked = cfg.checkUpdates !== false;
   $('cfg-fallback').checked = Boolean(cfg.fallbackToOneComme);
+  $('cfg-split-playback').checked = cfg.splitPlayback !== false;
 
   const s = cfg.server || {};
   const devEl = document.querySelector(`input[name="computeDevice"][value="${s.computeDevice || 'auto'}"]`);
@@ -435,7 +445,7 @@ function attachWsl3Polling(job) {
         $('wsl3-spinner').classList.add('hidden');
         $('wsl3-progress-fill').classList.remove('animated');
         $('btn-wsl3-setup').disabled = false;
-        showToast('WSL 3 環境の自動セットアップが完了しました！');
+        showToast(cur.message);
         fetchStatus(true);
       } else if (cur.status === 'error') {
         clearInterval(wsl3PollTimer);
@@ -454,6 +464,61 @@ function attachWsl3Polling(job) {
     }
   }, 1000);
 }
+
+// 更新とメンテナンス
+function renderUpdate(u) {
+  if (!u) return;
+  let text = `現在の版: ${u.current}`;
+  if (u.restartRequired) text = `✅ ${u.installed} に入れ替えました。わんコメを再起動すると反映されます。`;
+  else if (u.available) text += ` / 新しい版 ${u.latest} があります`;
+  else if (u.error) text += ` / ${u.error}`;
+  else if (u.latest) text += '（最新です）';
+  $('update-state').textContent = text;
+  $('update-notes').textContent = u.notes || '';
+  $('update-notes-wrap').classList.toggle('hidden', !(u.available && u.notes));
+  $('btn-update-apply').classList.toggle('hidden', !u.available || u.restartRequired);
+  $('btn-update-rollback').classList.toggle('hidden', !u.previous);
+  $('btn-update-rollback').textContent = `${u.previous} に戻す`;
+  $('banner-update-text').textContent = u.restartRequired ? text : `⬆ 新しい版 ${u.latest} があります（現在 ${u.current}）`;
+  $('btn-jump-update').classList.toggle('hidden', u.restartRequired);
+  $('banner-update').classList.toggle('hidden', !u.available && !u.restartRequired);
+}
+
+async function runUpdateAction(action, button, question) {
+  if (question && !window.confirm(question)) return;
+  button.disabled = true;
+  try {
+    const { update } = await apiJson(`/api/update/${action}`, { method: 'POST' });
+    renderUpdate(update);
+    showToast(update.restartRequired ? 'わんコメを再起動すると反映されます' : (update.error || (update.available ? `新しい版 ${update.latest} があります` : '最新版です')));
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function runRebuild(target, question) {
+  if (!window.confirm(question)) return;
+  try {
+    const { job } = await apiJson(`/api/rebuild/${target}`, { method: 'POST' });
+    switchTab('performance'); // 進捗バーとログはこのタブにある
+    attachWsl3Polling(job);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+$('btn-jump-update').addEventListener('click', () => switchTab('logs'));
+$('btn-update-check').addEventListener('click', (e) => runUpdateAction('check', e.currentTarget));
+$('btn-update-apply').addEventListener('click', (e) => runUpdateAction('apply', e.currentTarget, 'プラグインを更新しますか？\n声・設定・導入済みの環境は残ります。反映にはわんコメの再起動が必要です。'));
+$('btn-update-rollback').addEventListener('click', (e) => runUpdateAction('rollback', e.currentTarget, '1つ前の版に戻しますか？\n反映にはわんコメの再起動が必要です。'));
+$('cfg-check-updates').addEventListener('change', async (e) => {
+  await apiJson('/api/config', { method: 'POST', body: JSON.stringify({ checkUpdates: e.target.checked }) });
+  showToast('設定を保存しました');
+});
+$('btn-rebuild-container').addEventListener('click', () => runRebuild('container', 'コンテナを最初から作り直しますか？\n数GBのダウンロードがあり、10分以上かかることがあります。完了後に「再起動」を押すと反映されます。'));
+$('btn-rebuild-venv').addEventListener('click', () => runRebuild('venv', 'Python 環境を作り直しますか？\n数GBのダウンロードがあり、その間は読み上げが止まります。失敗したときは元の環境に戻します。'));
 
 $('btn-refresh-sac').addEventListener('click', async () => {
   const info = await apiJson('/api/sac?refresh=1');
@@ -792,6 +857,7 @@ $('btn-save-integration').addEventListener('click', async () => {
       autoStartServer: $('cfg-auto-start').checked,
       warmupOnStart: $('cfg-warmup').checked,
       fallbackToOneComme: $('cfg-fallback').checked,
+      splitPlayback: $('cfg-split-playback').checked,
     }),
   });
   showToast('連携設定を保存しました！');

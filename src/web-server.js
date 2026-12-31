@@ -25,6 +25,7 @@ class WebServer {
     hardwareDetector = null,
     sacDetector = null,
     wsl3SetupManager = null,
+    updater = null,
     logger,
   }) {
     this.pluginDir = pluginDir;
@@ -37,6 +38,7 @@ class WebServer {
     this.hardwareDetector = hardwareDetector;
     this.sacDetector = sacDetector;
     this.wsl3SetupManager = wsl3SetupManager;
+    this.updater = updater;
     this.logger = logger;
 
     this.server = null;
@@ -291,6 +293,47 @@ class WebServer {
       return this._sendJson(res, result.ok ? 200 : 500, result);
     }
 
+    // プラグイン本体の更新 API
+    const updateAction = (pathname.match(/^\/api\/update\/(check|apply|rollback)$/) || [])[1];
+    if (req.method === 'POST' && updateAction) {
+      if (!this.updater) return this._sendJson(res, 503, { error: '更新機能が初期化されていません。' });
+      // docker / scripts をビルドが読んでいる間は入れ替えない
+      if (updateAction !== 'check' && this.wsl3SetupManager?.activeJobId) {
+        return this._sendJson(res, 409, { error: 'セットアップの完了後にもう一度お試しください。' });
+      }
+      try {
+        return this._sendJson(res, 200, { update: await this.updater[updateAction]() });
+      } catch (err) {
+        this.logger.error(`更新エラー: ${err.message}`);
+        return this._sendJson(res, 400, { error: err.message });
+      }
+    }
+
+    // 環境の作り直し API（進捗は /api/wsl3/setup/:id で取得する）
+    const rebuildTarget = (pathname.match(/^\/api\/rebuild\/(container|venv)$/) || [])[1];
+    if (req.method === 'POST' && rebuildTarget) {
+      if (!this.wsl3SetupManager) return this._sendJson(res, 503, { error: 'セットアップ機能が初期化されていません。' });
+      if (this.updater?.busy) return this._sendJson(res, 409, { error: '更新の完了後にもう一度お試しください。' });
+      try {
+        const sm = this.serverManager;
+        let wasRunning = false;
+        const job = rebuildTarget === 'container'
+          ? await this.wsl3SetupManager.startSetup({ noCache: true })
+          : await this.wsl3SetupManager.startVenvRebuild({
+            beforeStart: async () => {
+              wasRunning = sm.activeBackend === 'irodori-server' && ['ready', 'starting'].includes(sm.state);
+              if (wasRunning) await sm.stop();
+            },
+            afterFinish: () => {
+              if (wasRunning) sm.start().catch((err) => this.logger.error(`サーバー再開エラー: ${err.message}`));
+            },
+          });
+        return this._sendJson(res, 202, { job });
+      } catch (err) {
+        return this._sendJson(res, 400, { error: err.message });
+      }
+    }
+
     // ステータス・ログ・プリセット
     if (req.method === 'GET' && pathname === '/api/status') {
       const cfg = this.configManager.get();
@@ -305,6 +348,7 @@ class WebServer {
         server: this.serverManager.getStatus(),
         hardware,
         sac,
+        update: this.updater ? this.updater.getStatus() : null,
         wsl3Setup: this.wsl3SetupManager ? this.wsl3SetupManager.getLatestJob() : null,
         latency: this.audioPlayer.getLatencyStats(),
         queue: this.audioPlayer.getQueueInfo(),

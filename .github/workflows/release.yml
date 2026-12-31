@@ -42,6 +42,11 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          # 利用者の更新機能は版を比べるため、package.json とタグを必ず一致させる
+          if [ "${TAG#v}" != "$(node -p 'require("./package.json").version')" ]; then
+            echo "::error::タグ ${TAG} と package.json の version が一致しません。package.json を更新してからタグを付けてください。"
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "zip_name=onecomme-irodori-plugin-${TAG}.zip" >> "$GITHUB_OUTPUT"
 

@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { safeUnlink, resolvePowerShellExe } = require('./utils');
+const { preprocessText, splitForPlayback } = require('./tts-client');
 
 // 音声の末尾が出力バッファに残っている間に止めないための余白
 const PLAYBACK_TAIL_MS = 120;
@@ -183,8 +184,10 @@ class AudioPlayer {
 
     // 0 は無制限（全コメントを読み上げる）
     const maxQueue = Math.max(0, Number(cfg.maxQueueSize) || 0);
-    while (maxQueue > 0 && this.pendingQueue.length + this.readyQueue.length >= maxQueue) {
-      const dropped = this.pendingQueue.length > 0 ? this.pendingQueue.shift() : this.readyQueue.shift();
+    const isComment = (x) => !x.continuation; // 読み上げ途中のコメントの続きは、数えず捨てない
+    while (maxQueue > 0 && this.pendingQueue.filter(isComment).length + this.readyQueue.filter(isComment).length >= maxQueue) {
+      const queue = this.pendingQueue.some(isComment) ? this.pendingQueue : this.readyQueue;
+      const [dropped] = queue.splice(queue.findIndex(isComment), 1);
       this.logger.warn(`キュー上限 (${maxQueue}) 超過のため古いコメントをスキップ: ${dropped.text.slice(0, 20)}`);
     }
 
@@ -210,6 +213,29 @@ class AudioPlayer {
   }
 
   /**
+   * 次に合成する1件を取り出す。合成に時間のかかる iGPU / CPU では文を句読点で区切り、
+   * 最初の区切りだけを返して残りは列の先頭へ戻す（できた区切りから再生を始めるため）
+   */
+  _takeNextPart(cfg) {
+    const item = this.pendingQueue.shift();
+    const device = this.serverManager ? this.serverManager.effectiveDevice : '';
+    if (item.isPart || !cfg.splitPlayback || !['igpu', 'cpu'].includes(device)) return item;
+
+    const text = item.overrides.skipPreprocess ? item.text : preprocessText(item.text, cfg);
+    const parts = splitForPlayback(text);
+    if (parts.length < 2) return item;
+    const items = parts.map((part, i) => ({
+      ...item,
+      text: part,
+      overrides: { ...item.overrides, skipPreprocess: true },
+      isPart: true,
+      continuation: i > 0,
+    }));
+    this.pendingQueue.unshift(...items.slice(1));
+    return items[0];
+  }
+
+  /**
    * 合成ステージ：再生中でも次の1件を裏で先読み合成して連続コメントの隙間を削減する
    */
   async _kickSynth() {
@@ -223,13 +249,13 @@ class AudioPlayer {
           continue;
         }
         // サーバー起動中に届いたコメントは捨てずに、準備ができ次第読み上げる
-        if (this.serverManager && this.serverManager.state === 'starting') {
+        if (this.serverManager && (this.serverManager.state === 'starting' || this.serverManager.recovering)) {
           await new Promise((r) => setTimeout(r, 100));
           continue;
         }
-        const item = this.pendingQueue.shift();
-        const generation = this._generation;
         const cfg = this.configManager.get();
+        const item = this._takeNextPart(cfg);
+        const generation = this._generation;
         const activeBackend = this.serverManager ? this.serverManager.activeBackend : 'irodori-server';
         const baseUrl = this.serverManager ? this.serverManager.getBaseUrl(cfg) : null;
         try {
@@ -249,6 +275,9 @@ class AudioPlayer {
           this._kickPlay();
         } catch (err) {
           this.logger.error(`音声合成エラー: ${err.message}`);
+          if (err.retryable && !item.retried && generation === this._generation) {
+            this.pendingQueue.unshift({ ...item, retried: true });
+          }
         }
       }
     } finally {
@@ -268,7 +297,7 @@ class AudioPlayer {
         // 実際に音が出始めた時点で応答時間を記録する
         let recorded = false;
         const markStarted = () => {
-          if (recorded) return;
+          if (recorded || item.continuation) return; // 応答時間は最初の区切りで評価する
           recorded = true;
           const totalMs = Date.now() - item.enqueuedAt;
           this.recordLatency({

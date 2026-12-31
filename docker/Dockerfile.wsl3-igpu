@@ -1,7 +1,7 @@
 # onecom-irodori WSL 3 (wslc.exe) コンテナイメージ：Intel iGPU 版 (PyTorch XPU)
 # SAC を切らず、ゲーム用 dGPU も使わずに Irodori-TTS-Server を内蔵GPUで実行する
 FROM ubuntu:26.04
-ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 UV_LINK_MODE=copy
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 UV_LINK_MODE=copy UV_NO_CACHE=1
 RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates ffmpeg libsndfile1 pipx libze1 libze-intel-gpu1 intel-opencl-icd && rm -rf /var/lib/apt/lists/*
 RUN pipx install uv
 ENV PATH=/root/.local/bin:$PATH
@@ -21,7 +21,7 @@ RUN uv pip install --python /app/venv/bin/python --index-url https://pypi.org/si
 RUN uv venv --python 3.12 /opt/extractor-venv \
     && echo "diffq ; python_version < '3'" > /opt/extractor-overrides.txt \
     && uv pip install --python /opt/extractor-venv/bin/python --override /opt/extractor-overrides.txt \
-        yt-dlp "audio-separator[cpu]"
+        --torch-backend cpu yt-dlp "audio-separator[cpu]"
 COPY scripts/yt_voice_extract.py /app/yt_voice_extract.py
 
 # WSL の /dev/dxg では、約31MBを超える確保が複数に分割されると Intel ドライバーが異常終了する。
@@ -31,6 +31,8 @@ ENV LD_LIBRARY_PATH=/usr/lib/wsl/lib \
     NEO_CACHE_PERSISTENT=1 NEO_CACHE_DIR=/root/.cache/huggingface/neo-cache NEO_CACHE_MAX_SIZE=4294967296
 WORKDIR /app/server
 RUN mkdir -p /app/voices /root/.cache/huggingface
+# 中身を変えたら数字を上げること。利用者の設定画面と install-to-onecomme.bat が作り直しを案内する
+LABEL onecom-irodori.revision="2"
 EXPOSE 8088
 ENTRYPOINT ["/bin/sh", "-c", "mkdir -p \"$NEO_CACHE_DIR\"; exec /app/venv/bin/python -m irodori_openai_tts \"$@\"", "irodori"]
 CMD ["--host", "0.0.0.0", "--port", "8088"]

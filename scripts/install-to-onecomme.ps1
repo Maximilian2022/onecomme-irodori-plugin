@@ -4,7 +4,10 @@
 #    isDirectory() が false を返すため、わんコメに確実に認識させるには実フォルダ配置が必須。
 param(
     [ValidateSet('ask', 'wsl3', 'native', 'both', 'skip')]
-    [string]$SetupMode = 'ask'
+    [string]$SetupMode = 'ask',
+    # WSL 3 で使う GPU。igpu はゲーム用 GPU を使わない Intel iGPU 版
+    [ValidateSet('ask', 'auto', 'igpu')]
+    [string]$Wsl3Device = 'ask'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -90,15 +93,39 @@ Write-Host ""
 # ---- 推論環境の自動診断 ----
 $WslcPath = 'C:\Program Files\WSL\wslc.exe'
 $HasWsl3 = Test-Path -LiteralPath $WslcPath
-$Wsl3ImageName = 'onecom-irodori:latest'
 $Wsl3HfVolume = 'onecom-irodori-hf'
 $Wsl3ImageBuilt = $false
+$Wsl3ImageOutdated = $false
+
+# 保存済みの設定から、使っている版（NVIDIA/CPU 版 or Intel iGPU 版）を判断する
+$StatePath = Join-Path $DestDir 'state.json'
+$SavedDevice = ''
+if (Test-Path -LiteralPath $StatePath) {
+    try {
+        $savedServer = (Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable)['server']
+        if ($savedServer) { $SavedDevice = [string]$savedServer['computeDevice'] }
+    } catch {}
+}
+
+function Get-Wsl3Variant {
+    param([bool]$UseIgpu)
+    if ($UseIgpu) { return @{ Image = 'onecom-irodori:igpu'; Dockerfile = 'docker\Dockerfile.wsl3-igpu' } }
+    return @{ Image = 'onecom-irodori:latest'; Dockerfile = 'docker\Dockerfile.wsl3' }
+}
 
 if ($HasWsl3) {
     try {
-        $imgOut = & $WslcPath images --format json 2>$null
-        if ($LASTEXITCODE -eq 0 -and $imgOut -and ($imgOut -join "`n") -match 'onecom-irodori') {
+        $variant = Get-Wsl3Variant -UseIgpu ($SavedDevice -eq 'igpu')
+        $imgOut = & $WslcPath image inspect $variant.Image 2>$null
+        if ($LASTEXITCODE -eq 0 -and $imgOut) {
             $Wsl3ImageBuilt = $true
+            # イメージの LABEL と、新しい Dockerfile が求める版を比べる（ラベルのない古いイメージは 0）
+            $labels = (($imgOut -join "`n") | ConvertFrom-Json -AsHashtable -NoEnumerate)[0]['Config']['Labels']
+            $currentRev = if ($labels) { [int]$labels['onecom-irodori.revision'] } else { 0 }
+            $dockerText = Get-Content -LiteralPath (Join-Path $DestDir $variant.Dockerfile) -Raw
+            if ($dockerText -match '(?m)^LABEL onecom-irodori\.revision="(\d+)"') {
+                $Wsl3ImageOutdated = $currentRev -lt [int]$Matches[1]
+            }
         }
     } catch {}
 }
@@ -122,7 +149,7 @@ $SacLabel = switch ($SacState) {
 Write-Host "------ 環境診断 ------" -ForegroundColor Cyan
 Write-Host "  Smart App Control : $SacLabel"
 Write-Host "  WSL 3 (wslc.exe)  : $(if ($HasWsl3) { '利用可能' } else { '未導入' })"
-Write-Host "  WSL 3 イメージ    : $(if ($Wsl3ImageBuilt) { '構築済み' } else { '未構築' })"
+Write-Host "  WSL 3 イメージ    : $(if (-not $Wsl3ImageBuilt) { '未構築' } elseif ($Wsl3ImageOutdated) { '作り直しが必要（古い版）' } else { '構築済み（最新）' })"
 Write-Host "  ネイティブ環境    : $(if ($HasNative) { 'セットアップ済み' } else { '未セットアップ' })"
 Write-Host "----------------------" -ForegroundColor Cyan
 Write-Host ""
@@ -131,12 +158,19 @@ Write-Host ""
 $SelectedMode = $SetupMode
 if ($SelectedMode -eq 'ask') {
     if ($Wsl3ImageBuilt -or $HasNative) {
-        Write-Host "既に推論環境がセットアップされています。" -ForegroundColor Green
-        Write-Host "  [Enter] スキップ（プラグイン更新のみで完了）"
+        if ($Wsl3ImageOutdated) {
+            Write-Host "今回の更新では、WSL 3 コンテナイメージの作り直しが必要です。" -ForegroundColor Yellow
+            Write-Host "  [Enter] 作り直す（おすすめ）"
+            Write-Host "  [0] スキップ（プラグイン更新のみ。後から設定画面でも作り直せます）"
+        } else {
+            Write-Host "既に推論環境がセットアップされています。" -ForegroundColor Green
+            Write-Host "  [Enter] スキップ（プラグイン更新のみで完了）"
+        }
         Write-Host "  [1] WSL 3 コンテナを再ビルド（SAC完全対応）"
         Write-Host "  [2] Windows ネイティブ環境を再セットアップ"
         Write-Host "  [3] 両方セットアップ"
-        $ans = (Read-Host "選択してください [Enter=スキップ]").Trim()
+        $ans = (Read-Host "選択してください").Trim()
+        if (-not $ans -and $Wsl3ImageOutdated) { $ans = '1' }
         $SelectedMode = switch ($ans) {
             '1' { 'wsl3' }
             '2' { 'native' }
@@ -161,8 +195,25 @@ if ($SelectedMode -eq 'ask') {
     }
 }
 
+# Intel iGPU がある PC では、ゲーム用 GPU を使わない iGPU 版も選べる（既定は現在の設定）
+$UseIgpu = $Wsl3Device -eq 'igpu'
+if ($SelectedMode -in @('wsl3', 'both') -and $HasWsl3 -and $Wsl3Device -eq 'ask') {
+    $hasIntelIgpu = [bool](Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match 'Intel' -and $_.Name -notmatch 'Arc\(TM\) [AB]\d' })
+    if ($hasIntelIgpu) {
+        $defaultGpu = if ($SavedDevice -eq 'igpu') { '2' } else { '1' }
+        Write-Host ""
+        Write-Host "WSL 3 で使う GPU を選んでください：" -ForegroundColor Yellow
+        Write-Host "  [1] 自動（NVIDIA GPU があれば使用・最速）"
+        Write-Host "  [2] Intel iGPU（ゲーム優先。ゲーム用 GPU を使いません）"
+        $gpuAns = (Read-Host "選択してください [Enter=$defaultGpu]").Trim()
+        if (-not $gpuAns) { $gpuAns = $defaultGpu }
+        $UseIgpu = $gpuAns -eq '2'
+    }
+}
+
 function Invoke-Wsl3Setup {
-    param([string]$TargetDir)
+    param([string]$TargetDir, [bool]$UseIgpu = $false)
     if (-not (Test-Path -LiteralPath $WslcPath)) {
         Write-Host "警告: WSL 3 (wslc.exe) が見つかりません。管理者 PowerShell で 'wsl --update' を実行後に再試行してください。" -ForegroundColor Yellow
         return $false
@@ -173,7 +224,9 @@ function Invoke-Wsl3Setup {
         $null = & nvidia-smi --query-gpu=name --format=csv,noheader 2>$null
         if ($LASTEXITCODE -eq 0) { $hasCuda = $true }
     } catch {}
-    $extra = if ($hasCuda) { 'cu128' } else { 'cpu' }
+    $extra = if ($UseIgpu) { 'igpu' } elseif ($hasCuda) { 'cu128' } else { 'cpu' }
+    $variant = Get-Wsl3Variant -UseIgpu $UseIgpu
+    $Wsl3ImageName = $variant.Image
 
     Write-Host ""
     Write-Host "WSL 3 コンテナイメージを構築します (image=$Wsl3ImageName, backend=$extra)..." -ForegroundColor Cyan
@@ -181,7 +234,7 @@ function Invoke-Wsl3Setup {
     & $WslcPath volume create $Wsl3HfVolume *> $null
 
     Write-Progress -Activity "WSL 3 自動セットアップ" -Status "コンテナイメージをビルド中（初回は数分かかります）..." -PercentComplete 35
-    $dockerfile = Join-Path $TargetDir 'docker\Dockerfile.wsl3'
+    $dockerfile = Join-Path $TargetDir $variant.Dockerfile
     & $WslcPath build -f $dockerfile -t $Wsl3ImageName --build-arg "IRODORI_TTS_BACKEND=$extra" --progress plain $TargetDir
     $buildExit = $LASTEXITCODE
     Write-Progress -Activity "WSL 3 自動セットアップ" -Status "完了" -PercentComplete 100 -Completed
@@ -204,6 +257,11 @@ function Invoke-Wsl3Setup {
         $stateObj['server'] = @{}
     }
     $stateObj['server']['backend'] = 'wsl3'
+    if ($UseIgpu) {
+        $stateObj['server']['computeDevice'] = 'igpu'
+    } elseif ($stateObj['server']['computeDevice'] -eq 'igpu') {
+        $stateObj['server']['computeDevice'] = 'auto'
+    }
     $stateObj | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $statePath -Encoding UTF8
 
     Write-Host "OK: WSL 3 セットアップ完了（自動で WSL 3 モードに設定しました）！" -ForegroundColor Green
@@ -211,7 +269,7 @@ function Invoke-Wsl3Setup {
 }
 
 if ($SelectedMode -eq 'wsl3' -or $SelectedMode -eq 'both') {
-    $ok = Invoke-Wsl3Setup -TargetDir $DestDir
+    $ok = Invoke-Wsl3Setup -TargetDir $DestDir -UseIgpu $UseIgpu
     if (-not $ok -and $SelectedMode -eq 'wsl3') {
         Write-Host "※ 後から設定画面（http://127.0.0.1:18765/）でも再実行できます。" -ForegroundColor DarkGray
     }

@@ -1,10 +1,12 @@
 'use strict';
 
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -16,10 +18,12 @@ const {
   detectSacBlockError,
   detectSacExitCode,
   parseWslcVersion,
-  parseWslcImagesJson,
+  parseWslcImagesJson, parseImageRevision, readRequiredImageRevision,
 } = require('../src/sac-detector.js');
 const { ServerManager } = require('../src/server-manager.js');
-const { TtsClient, preprocessText } = require('../src/tts-client.js');
+const { TtsClient, splitForPlayback, preprocessText } = require('../src/tts-client.js');
+const { Wsl3SetupManager } = require('../src/wsl3-setup.js');
+const { Updater, readZip, compareVersions, MANAGED_ENTRIES } = require('../src/updater.js');
 const { AudioPlayer, prepareWav } = require('../src/audio-player.js');
 const { YoutubeExtractor, isValidYoutubeUrl } = require('../src/youtube-extractor.js');
 const { WebServer } = require('../src/web-server.js');
@@ -385,6 +389,10 @@ try {
       true
     );
     assert.equal(parseWslcImagesJson('[]', 'onecom-irodori:latest'), false);
+    assert.equal(parseImageRevision('[{"Config":{"Labels":{"onecom-irodori.revision":"2"}}}]'), 2);
+    assert.equal(parseImageRevision('[{"Config":{"Labels":null}}]'), 0);
+    assert.equal(parseImageRevision('broken'), null);
+    for (const image of ['onecom-irodori:latest', 'onecom-irodori:igpu']) assert.ok(readRequiredImageRevision(image) >= 2);
 
     const logger = new RingLogger(20);
     const cm = new ConfigManager({ pluginDir: path.join(tmpDir, 'wsl3-sm') });
@@ -409,6 +417,7 @@ try {
     assert.equal(planIgpu.activeBackend, 'wsl3');
     assert.equal(planIgpu.effectiveDevice, 'igpu');
     assert.equal(planIgpu.args.at(-1), 'onecom-irodori:igpu');
+    assert.ok(planIgpu.args.includes('IRODORI_EMPTY_CACHE_INTERVAL=0'));
     assert.ok(planIgpu.args.includes('IRODORI_MODEL_DEVICE=xpu') && planIgpu.args.includes('IRODORI_CODEC_DEVICE=xpu'));
     const planIgpuUnbuilt = sm.resolveExecutionPlan(igpuCfg, igpuHw, { installed: true, speechCppInstalled: true },
       { ...sacOnReady, wsl3: { ...sacOnReady.wsl3, imageBuilt: false } });
@@ -464,6 +473,190 @@ try {
     } finally {
       ap.destroy();
     }
+  });
+
+  await test('server-manager: GPUエラーで自動再起動し、失敗したコメントを読み直す', async () => {
+    const dir = path.join(tmpDir, 'lost');
+    let broken = true;
+    const srv = http.createServer((req, res) => {
+      req.resume();
+      if (broken) { res.writeHead(500); res.end('{"error":{"message":"UR_RESULT_ERROR_DEVICE_LOST"}}'); return; }
+      res.writeHead(200, { 'Content-Type': 'audio/wav' });
+      res.end(makeDummyWav());
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const logger = new RingLogger(50);
+    const cm = new ConfigManager({ pluginDir: dir, initialData: { ttsPort: srv.address().port } });
+    const tc = new TtsClient({ voicesDir: path.join(dir, 'voices'), logger });
+    const sm = new ServerManager({ pluginDir: dir, configManager: cm, logger, ttsClient: tc });
+    const ap = new AudioPlayer({ pluginDir: dir, configManager: cm, ttsClient: tc, serverManager: sm, logger });
+    let restarts = 0;
+    sm.state = 'ready';
+    sm.restart = async () => { restarts += 1; sm.state = 'stopped'; await new Promise((r) => setTimeout(r, 150)); broken = false; sm.state = 'ready'; };
+    let played = 0;
+    ap._playOnPc = async (_b, _v, onStarted) => { played += 1; onStarted(); };
+    try {
+      ap.enqueue('一件目');
+      ap.enqueue('二件目');
+      for (let i = 0; i < 60 && played < 2; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.equal(restarts, 1);
+      assert.equal(played, 2);
+    } finally {
+      ap.destroy();
+      srv.closeAllConnections();
+      srv.close();
+    }
+  });
+
+  await test('audio-player: 句読点で区切り、できた部分から順に再生（iGPU / CPU）', async () => {
+    const long = '昨日のアーカイブも見ました！最後の逆転すごかったので、また同じメンバーでやってほしいです';
+    assert.deepEqual(splitForPlayback(long), ['昨日のアーカイブも見ました！', '最後の逆転すごかったので、また同じメンバーでやってほしいです']);
+    for (const t of ['さっきの回避うますぎてびっくりした', 'this is a long english comment', '[笑い]昨日のアーカイブも見ました！最後すごかった', '昨日のアーカイブも見ました！！w', '初見です、よろしく！']) {
+      assert.deepEqual(splitForPlayback(t), [t]);
+    }
+    assert.equal(splitForPlayback('わこつです 今日は何時まで配信しますか').length, 2);
+    for (const t of [long, 'えっ！？「まじで。」って言ってた…すごい、すごすぎる、ほんとに。次も見ます']) assert.equal(splitForPlayback(t).join(''), t);
+
+    const cm = new ConfigManager({ pluginDir: path.join(tmpDir, 'split') });
+    const server = { state: 'ready', activeBackend: 'wsl3', effectiveDevice: 'igpu', getBaseUrl: () => '' };
+    const asked = [];
+    const ttsClient = { synthesize: async (text) => { asked.push(text); return { buffer: makeDummyWav(), synthMs: 1 }; } };
+    const ap = new AudioPlayer({ pluginDir: tmpDir, configManager: cm, ttsClient, serverManager: server, logger: new RingLogger(50) });
+    let played = 0;
+    ap._playOnPc = async (_b, _v, onStarted) => { played += 1; onStarted(); };
+    try {
+      ap.enqueue(long);
+      ap.enqueue('こんにちは');
+      for (let i = 0; i < 40 && played < 3; i++) await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(asked, [...splitForPlayback(long), 'こんにちは']);
+      assert.equal(ap.getLatencyStats().count, 2); // コメント単位で数える
+      server.effectiveDevice = 'dgpu';
+      ap.enqueue(long);
+      for (let i = 0; i < 40 && played < 4; i++) await new Promise((r) => setTimeout(r, 25));
+      assert.equal(asked.at(-1), long);
+    } finally {
+      ap.destroy();
+    }
+  });
+
+  await test('updater: 確認・照合・入れ替え・復元（声と設定は残す）', async () => {
+    const makeZip = (files) => {
+      const locals = [];
+      const centrals = [];
+      let offset = 0;
+      for (const [name, text] of Object.entries(files)) {
+        const nameBuf = Buffer.from(name);
+        const raw = Buffer.from(text);
+        const data = zlib.deflateRawSync(raw);
+        const local = Buffer.alloc(30);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt16LE(nameBuf.length, 26);
+        const central = Buffer.alloc(46);
+        central.writeUInt32LE(0x02014b50, 0);
+        central.writeUInt16LE(8, 10);
+        central.writeUInt32LE(data.length, 20);
+        central.writeUInt32LE(raw.length, 24);
+        central.writeUInt16LE(nameBuf.length, 28);
+        central.writeUInt32LE(offset, 42);
+        locals.push(local, nameBuf, data);
+        centrals.push(central, nameBuf);
+        offset += 30 + nameBuf.length + data.length;
+      }
+      const dir = Buffer.concat(centrals);
+      const end = Buffer.alloc(22);
+      end.writeUInt32LE(0x06054b50, 0);
+      end.writeUInt16LE(Object.keys(files).length, 10);
+      end.writeUInt32LE(dir.length, 12);
+      end.writeUInt32LE(offset, 16);
+      return Buffer.concat([...locals, dir, end]);
+    };
+    const tree = (v) => Object.fromEntries(MANAGED_ENTRIES.map((e) => [
+      /^(src|ui|scripts|docker)$/.test(e) ? `${e}/a.txt` : e,
+      e === 'package.json' ? JSON.stringify({ version: v }) : v,
+    ]));
+    const dir = path.join(tmpDir, 'upd');
+    for (const [name, text] of Object.entries({ ...tree('1.0.0'), 'src/old.txt': 'x', 'state.json': 'keep', 'voices/me.wav': 'keep' })) {
+      fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+      fs.writeFileSync(path.join(dir, name), text);
+    }
+    const read = (name) => fs.readFileSync(path.join(dir, name), 'utf8');
+
+    let zip = makeZip(Object.fromEntries(Object.entries(tree('1.10.0')).map(([k, v]) => [`onecom-irodori/${k}`, v])));
+    let digest = crypto.createHash('sha256').update(zip).digest('hex');
+    const base = 'https://github.com/Maximilian2022/onecomme-irodori-plugin/releases/download/v1.10.0/';
+    const fetchImpl = async (url) => (url.includes('api.github.com')
+      ? Response.json({ tag_name: 'v1.10.0', body: 'notes', assets: [{ name: 'onecomme-irodori-plugin-v1.10.0.zip', browser_download_url: `${base}x.zip`, digest: `sha256:${digest}` }] })
+      : new Response(zip));
+    const up = new Updater({ pluginDir: dir, logger: new RingLogger(20), fetchImpl });
+    assert.equal((await up.check()).available, true);
+    assert.equal(read('src/a.txt'), '1.0.0'); // 確認だけでは何も変えない
+
+    const good = digest;
+    digest = '0'.repeat(64);
+    await assert.rejects(up.apply(), /ハッシュ値が一致しない/);
+    assert.equal(read('src/a.txt'), '1.0.0');
+    digest = good;
+
+    // 途中で失敗したら元の版に戻る
+    const rename = fs.renameSync;
+    fs.renameSync = (a, b) => { if (String(a).includes('staging') && String(a).endsWith('package.json')) throw new Error('locked'); return rename(a, b); };
+    try { await assert.rejects(up.apply(), /元の版に戻しました/); } finally { fs.renameSync = rename; }
+    assert.equal(read('src/a.txt') + read('package.json'), '1.0.0{"version":"1.0.0"}');
+    assert.ok(fs.existsSync(path.join(dir, 'src/old.txt')));
+
+    const applied = await up.apply();
+    assert.equal(applied.restartRequired, true);
+    assert.equal(applied.available, false);
+    assert.equal(applied.previous, '1.0.0');
+    assert.equal(read('src/a.txt'), '1.10.0');
+    assert.equal(fs.existsSync(path.join(dir, 'src/old.txt')), false);
+    assert.equal(read('state.json') + read('voices/me.wav'), 'keepkeep');
+
+    const back = await up.rollback();
+    assert.equal(back.installed, '1.0.0');
+    assert.equal(back.previous, '1.10.0');
+    assert.ok(fs.existsSync(path.join(dir, 'src/old.txt')));
+
+    assert.ok(compareVersions('v1.10.0', '1.9.9') > 0);
+    assert.throws(() => readZip(makeZip({ 'onecom-irodori/../../evil.js': 'x' })), /不正なパス/);
+    const offline = new Updater({ pluginDir: dir, logger: new RingLogger(20), fetchImpl: async () => { throw new Error('offline'); } });
+    assert.equal((await offline.check()).available, false);
+    fs.mkdirSync(path.join(dir, '.git'));
+    await assert.rejects(up.apply(), /Git/);
+  });
+
+  await test('venv の作り直し: 失敗したら元へ戻し、SAC有効時は実行しない', async () => {
+    const dir = path.join(tmpDir, 'venv');
+    const venv = path.join(dir, 'runtime', 'Irodori-TTS-Server', '.venv');
+    const extractor = path.join(dir, 'runtime', 'extractor-venv');
+    const install = (mark) => {
+      for (const [d, probe] of [[venv, 'irodori_tts'], [extractor, 'audio_separator']]) {
+        fs.mkdirSync(path.join(d, 'Lib', 'site-packages', probe), { recursive: true });
+        fs.writeFileSync(path.join(d, 'mark'), mark);
+      }
+    };
+    install('old');
+    const sac = { state: 'off' };
+    const mgr = new Wsl3SetupManager({ pluginDir: dir, configManager: null, sacDetector: { detect: async () => ({ sac }) }, logger: new RingLogger(20) });
+    mgr._resolvePwsh = () => 'pwsh.exe';
+    const run = async (script) => {
+      mgr._runSetupScript = script;
+      let job;
+      await new Promise((resolve, reject) => { mgr.startVenvRebuild({ afterFinish: resolve }).then((j) => { job = j; }, reject); });
+      return job;
+    };
+    const mark = () => fs.readFileSync(path.join(venv, 'mark'), 'utf8') + fs.readFileSync(path.join(extractor, 'mark'), 'utf8');
+
+    assert.equal((await run(async () => { fs.mkdirSync(venv, { recursive: true }); return 1; })).status, 'error');
+    assert.equal(mark(), 'oldold');
+    assert.equal((await run(async () => 0)).status, 'error'); // 終了コード0でも中身が無ければ失敗とみなす
+    assert.equal(mark(), 'oldold');
+    assert.equal((await run(async () => { install('new'); return 0; })).status, 'completed');
+    assert.equal(mark(), 'newnew');
+    assert.equal(fs.existsSync(`${venv}.old`), false);
+    sac.state = 'on';
+    await assert.rejects(mgr.startVenvRebuild(), /Smart App Control/);
+    assert.equal(mark(), 'newnew');
   });
 
   await test('audio-player: 合成中のクリア・起動待ち・無制限キュー・初動評価', async () => {

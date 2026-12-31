@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const path = require('path');
 const { execFile } = require('child_process');
 
 // Smart App Control (SAC) ブロックを示す代表的なエラーパターン
@@ -166,6 +167,40 @@ function querySacState() {
   });
 }
 
+/**
+ * このプラグインが必要とするイメージの版（Dockerfile の LABEL）を読む。不明なら null
+ */
+function readRequiredImageRevision(imageName, dockerDir = path.join(__dirname, '..', 'docker')) {
+  const file = String(imageName).endsWith(':igpu') ? 'Dockerfile.wsl3-igpu' : 'Dockerfile.wsl3';
+  try {
+    const m = fs.readFileSync(path.join(dockerDir, file), 'utf8').match(/^LABEL onecom-irodori\.revision="(\d+)"/m);
+    return m ? Number(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `wslc image inspect` の出力から版を読む。版を記録していない古いイメージは 0、読めなければ null
+ */
+function parseImageRevision(stdout) {
+  try {
+    const parsed = JSON.parse(String(stdout || ''));
+    const info = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (!info || !info.Config) return null;
+    return Number((info.Config.Labels || {})['onecom-irodori.revision']) || 0;
+  } catch {
+    return null;
+  }
+}
+
+function queryImageRevision(wslcPath, imageName) {
+  return new Promise((resolve) => {
+    execFile(wslcPath, ['image', 'inspect', imageName], { timeout: 8000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout) => resolve(err ? null : parseImageRevision(stdout)));
+  });
+}
+
 function queryWslcStatus(wslcPath, imageName) {
   return new Promise((resolve) => {
     if (!wslcPath) {
@@ -195,14 +230,19 @@ function queryWslcStatus(wslcPath, imageName) {
         wslcPath,
         ['images', '--format', 'json'],
         { timeout: 8000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
-        (imgErr, imgOut) => {
+        async (imgErr, imgOut) => {
           const imageBuilt = !imgErr && parseWslcImagesJson(imgOut, imageName);
+          const requiredRevision = readRequiredImageRevision(imageName);
+          const imageRevision = imageBuilt ? await queryImageRevision(wslcPath, imageName) : null;
           resolve({
             available: true,
             wslcPath,
             version,
             imageName,
             imageBuilt,
+            imageRevision,
+            // 版を読めなかったときは、作り直しを案内しない
+            imageOutdated: imageRevision !== null && requiredRevision !== null && imageRevision < requiredRevision,
           });
         }
       );
@@ -259,4 +299,6 @@ module.exports = {
   detectSacExitCode,
   parseWslcVersion,
   parseWslcImagesJson,
+  parseImageRevision,
+  readRequiredImageRevision,
 };

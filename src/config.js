@@ -15,6 +15,7 @@ const DEFAULT_CONFIG = {
   ttsPort: 18088,
   autoStartServer: true,
   warmupOnStart: true,
+  checkUpdates: true, // 起動時に GitHub で新しい版を確認する（適用は設定画面のボタンで行う）
   latencyTargetMs: 1000,
   voice: '',
   stylePreset: 'natural',
@@ -26,6 +27,7 @@ const DEFAULT_CONFIG = {
   seed: 42,
   numSteps: 0, // 0 の場合はモデルデフォルト（MF: 4ステップ / RF: 40ステップ）
   chunkingEnabled: false,
+  splitPlayback: true, // iGPU / CPU では句読点で区切り、できた区切りから順に再生する
   maxTextLength: 80,
   maxQueueSize: 0, // 0 = 無制限（全コメントを読み上げる）
   skipEmptyOrUrlOnly: true,
@@ -221,6 +223,8 @@ function normalizeConfig(raw) {
   merged.seed = Math.round(clampNumber(merged.seed, 0, 2147483647, 42));
   merged.numSteps = Math.round(clampNumber(merged.numSteps, 0, 100, 0));
   merged.chunkingEnabled = Boolean(merged.chunkingEnabled);
+  merged.checkUpdates = merged.checkUpdates !== false;
+  merged.splitPlayback = merged.splitPlayback !== false;
   merged.maxTextLength = Math.round(clampNumber(merged.maxTextLength, 10, 500, 80));
   merged.maxQueueSize = Math.round(clampNumber(merged.maxQueueSize, 0, 500, 0));
   merged.skipEmptyOrUrlOnly = Boolean(merged.skipEmptyOrUrlOnly);

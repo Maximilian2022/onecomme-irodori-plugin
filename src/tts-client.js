@@ -51,6 +51,39 @@ function preprocessText(rawText, cfg) {
   return text;
 }
 
+// これ以下の長さは分けなくても十分速い / 最初の区切りは短く / 続きは不自然に刻まない
+const SPLIT_TOTAL_MIN = 13;
+const SPLIT_FIRST_MIN = 4;
+const SPLIT_REST_MIN = 18;
+
+/**
+ * できた部分から再生を始められるよう、前処理済みの文を句読点で区切る。
+ * 区切れない文・タグ付きの文は1要素のまま返す
+ * @param {string} text
+ * @returns {string[]}
+ */
+function splitForPlayback(text) {
+  const spoken = (s) => (s.match(/[\p{L}\p{N}]/gu) || []).length;
+  if (/[[<]/.test(text) || spoken(text) < SPLIT_TOTAL_MIN) return [text];
+
+  // 空白は日本語の直後にあるものだけを区切りとみなす（英文を単語で切らない）
+  const pieces = text.match(/.+?(?:[。！？!?…、♪]+[」』）)]*|(?<=[\p{sc=Hira}\p{sc=Kana}\p{sc=Han}ー])\s+|$)/gsu) || [text];
+  const parts = [];
+  let current = '';
+  for (const piece of pieces) {
+    current += piece;
+    if (spoken(current) >= (parts.length === 0 ? SPLIT_FIRST_MIN : SPLIT_REST_MIN)) {
+      parts.push(current);
+      current = '';
+    }
+  }
+  if (current) {
+    if (parts.length > 0 && spoken(current) < SPLIT_FIRST_MIN) parts[parts.length - 1] += current;
+    else parts.push(current);
+  }
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+
 /**
  * Irodori-TTS-Server / speech.cpp 共通APIクライアント兼 voices/ 管理
  */
@@ -59,6 +92,7 @@ class TtsClient {
     this.voicesDir = voicesDir;
     this.logger = logger;
     ensureDir(voicesDir);
+    this.onServerError = null; // ServerManager が設定する。true を返すと再試行できる
   }
 
   listVoices() {
@@ -251,7 +285,9 @@ class TtsClient {
       });
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
-        throw new Error(`TTSサーバー応答エラー (${res.status}): ${errBody.slice(0, 300)}`);
+        const err = new Error(`TTSサーバー応答エラー (${res.status}): ${errBody.slice(0, 300)}`);
+        err.retryable = Boolean(this.onServerError && this.onServerError(errBody));
+        throw err;
       }
       const arrayBuf = await res.arrayBuffer();
       const synthMs = Date.now() - t0;
@@ -270,6 +306,7 @@ class TtsClient {
 module.exports = {
   TtsClient,
   preprocessText,
+  splitForPlayback,
   SUPPORTED_VOICE_EXTS,
   AUDIO_MIME_TYPES,
 };

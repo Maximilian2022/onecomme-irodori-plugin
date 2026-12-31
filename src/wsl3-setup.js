@@ -70,14 +70,126 @@ class Wsl3SetupManager {
     });
   }
 
+  _imageId(wslcExe, imageName) {
+    return new Promise((resolve) => {
+      execFile(wslcExe, ['image', 'inspect', imageName], { timeout: 10000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
+        try {
+          resolve(err ? '' : String(JSON.parse(stdout)[0].Id || ''));
+        } catch {
+          resolve('');
+        }
+      });
+    });
+  }
+
+  /**
+   * Windows ネイティブ版の Python 環境（venv）を作り直す。失敗したら元の環境へ戻す
+   * @param {Object} options
+   * @param {() => Promise<void>} [options.beforeStart] 使用中のサーバーを止める処理
+   * @param {() => void} [options.afterFinish]
+   */
+  async startVenvRebuild({ beforeStart = async () => {}, afterFinish = () => {} } = {}) {
+    if (this.activeJobId && this.jobs.get(this.activeJobId)?.status === 'running') {
+      throw new Error('別のセットアップが実行中です。完了するまでお待ちください。');
+    }
+    const { sac } = await this.sacDetector.detect({ force: true });
+    if (sac.state === 'on') {
+      throw new Error('Smart App Control が有効なため、作り直した Python が Windows に止められます。WSL 3 コンテナをご利用ください。');
+    }
+    const pwsh = this._resolvePwsh();
+    if (!pwsh) throw new Error('PowerShell 7 が見つかりません。setup.bat を一度実行してください。');
+
+    const runtimeDir = path.join(this.pluginDir, 'runtime');
+    // probe は、導入が最後まで終わったことの目印
+    const venvs = [
+      { dir: path.join(runtimeDir, 'Irodori-TTS-Server', '.venv'), probe: 'irodori_tts' },
+      { dir: path.join(runtimeDir, 'extractor-venv'), probe: 'audio_separator' },
+    ];
+    const job = {
+      id: crypto.randomUUID(), status: 'running', step: 'venv', percent: 10,
+      message: 'Python 環境を作り直しています（数分かかります）...',
+      logs: [], lastLogLine: '', error: '', startedAt: new Date().toISOString(), finishedAt: null,
+    };
+    this.jobs.set(job.id, job);
+    this.activeJobId = job.id;
+    this.latestJobId = job.id;
+
+    (async () => {
+      const moved = [];
+      let failure = '';
+      try {
+        await beforeStart();
+        for (const { dir } of venvs) {
+          fs.rmSync(`${dir}.old`, { recursive: true, force: true });
+          if (!fs.existsSync(dir)) continue;
+          fs.renameSync(dir, `${dir}.old`);
+          moved.push(dir);
+        }
+        const code = await this._runSetupScript(pwsh, job);
+        if (code !== 0) failure = `セットアップに失敗しました (exit code=${code}): ${job.lastLogLine}`;
+      } catch (err) {
+        failure = err.message;
+      }
+      const broken = venvs.filter(({ dir, probe }) => !fs.existsSync(path.join(dir, 'Lib', 'site-packages', probe)));
+      if (!failure && broken.length > 0) failure = `導入が完了しませんでした: ${broken.map((v) => v.probe).join(', ')}`;
+      for (const dir of moved) {
+        try {
+          if (failure) {
+            fs.rmSync(dir, { recursive: true, force: true });
+            fs.renameSync(`${dir}.old`, dir);
+          } else {
+            fs.rmSync(`${dir}.old`, { recursive: true, force: true });
+          }
+        } catch (err) {
+          this.logger.warn(`Python 環境の後片付けに失敗しました (${dir}): ${err.message}`);
+        }
+      }
+      job.finishedAt = new Date().toISOString();
+      this.activeJobId = null;
+      job.status = failure ? 'error' : 'completed';
+      job.error = failure && moved.length > 0 ? `${failure}（元の環境に戻しました）` : failure;
+      job.percent = failure ? job.percent : 100;
+      job.message = job.error || 'Python 環境の作り直しが完了しました！';
+      this.logger[failure ? 'error' : 'info'](job.message);
+      afterFinish();
+    })();
+    return job;
+  }
+
+  _resolvePwsh() {
+    const dirs = [path.join(process.env.ProgramFiles || 'C:\\Program Files', 'PowerShell', '7'), ...String(process.env.PATH || '').split(path.delimiter)];
+    return dirs.filter(Boolean).map((d) => path.join(d, 'pwsh.exe')).find((p) => fs.existsSync(p)) || '';
+  }
+
+  _runSetupScript(pwsh, job) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(pwsh, [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(this.pluginDir, 'scripts', 'setup.ps1'),
+      ], { cwd: this.pluginDir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      const onData = (chunk) => {
+        for (const line of chunk.toString('utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+          job.lastLogLine = line;
+          job.logs.push(line);
+          if (job.logs.length > 40) job.logs.shift();
+          const step = line.match(/^\[(\d)\/5\]/);
+          if (step) job.percent = Number(step[1]) * 18;
+        }
+      };
+      child.stdout.on('data', onData);
+      child.stderr.on('data', onData);
+      child.on('error', reject);
+      child.on('close', resolve);
+    });
+  }
+
   /**
    * WSL 3 コンテナイメージの自動ビルドを開始する（同時1ジョブ）
    */
-  async startSetup({ backendExtra = 'auto', autoSwitch = true } = {}) {
+  async startSetup({ backendExtra = 'auto', autoSwitch = true, noCache = false } = {}) {
     if (this.activeJobId) {
       const active = this.jobs.get(this.activeJobId);
       if (active && active.status === 'running') {
-        throw new Error('別の WSL 3 セットアップが実行中です。完了するまでお待ちください。');
+        throw new Error('別のセットアップが実行中です。完了するまでお待ちください。');
       }
     }
 
@@ -178,8 +290,11 @@ class Wsl3SetupManager {
         '-t', imageName,
         '--build-arg', `IRODORI_TTS_BACKEND=${extra}`,
         '--progress', 'plain',
+        ...(noCache ? ['--no-cache'] : []),
         this.pluginDir,
       ];
+
+      const oldImageId = await this._imageId(wslcExe, imageName);
 
       const child = spawn(wslcExe, args, {
         cwd: this.pluginDir,
@@ -213,6 +328,10 @@ class Wsl3SetupManager {
         job.finishedAt = new Date().toISOString();
         this.activeJobId = null;
         if (code === 0) {
+          // 置き換えられた自分の古いイメージを消す（1つ30GB近くあるため）。使用中なら残る
+          if (oldImageId && oldImageId !== await this._imageId(wslcExe, imageName)) {
+            execFile(wslcExe, ['image', 'remove', oldImageId], { timeout: 120000, windowsHide: true }, () => {});
+          }
           await this.sacDetector.detect({ imageName, force: true });
           if (autoSwitch) {
             this.configManager.update({ server: { backend: 'wsl3', computeDevice } });

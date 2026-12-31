@@ -7,7 +7,8 @@ ARG IRODORI_TTS_BACKEND=cu128
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONIOENCODING=utf-8 \
-    UV_LINK_MODE=copy
+    UV_LINK_MODE=copy \
+    UV_NO_CACHE=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
@@ -36,11 +37,18 @@ RUN uv sync --python 3.12 --extra ${IRODORI_TTS_BACKEND} \
 RUN uv venv --python 3.12 /opt/extractor-venv \
     && echo "diffq ; python_version < '3'" > /opt/extractor-overrides.txt \
     && uv pip install --python /opt/extractor-venv/bin/python --override /opt/extractor-overrides.txt \
-        yt-dlp "audio-separator[cpu]"
+        --torch-backend cpu yt-dlp "audio-separator[cpu]"
+# irodori-tts の NVIDIA 向け高速化 (Triton) は、実行時に C コンパイラで GPU カーネルをビルドする。
+# 結果はモデルと同じボリュームに保存し、次回起動時に再利用する
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*
+ENV TRITON_CACHE_DIR=/root/.cache/huggingface/triton-cache
+
 COPY scripts/yt_voice_extract.py /app/yt_voice_extract.py
 
 RUN mkdir -p /app/voices /root/.cache/huggingface
 
+# 中身を変えたら数字を上げること。利用者の設定画面と install-to-onecomme.bat が作り直しを案内する
+LABEL onecom-irodori.revision="2"
 EXPOSE 8088
 
 ENTRYPOINT ["/app/server/.venv/bin/python", "-m", "irodori_openai_tts"]

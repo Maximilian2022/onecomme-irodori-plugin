@@ -65,6 +65,32 @@ class ServerManager extends EventEmitter {
     this._lastActivityAt = 0;
     this._stoppingPromise = null;
     this._manualStop = false;
+    this.recovering = false; // GPU エラーからの自動再起動中
+    this._recoveries = [];
+    if (ttsClient) ttsClient.onServerError = (body) => this._handleSynthesisError(body);
+  }
+
+  /**
+   * GPU が失われるとサーバーは生きたまま合成だけ失敗し続けるので、自動で再起動する
+   * @returns {boolean} 再起動するなら true（呼び出し側は復帰後に再試行できる）
+   */
+  _handleSynthesisError(body) {
+    if (!/DEVICE_LOST/i.test(String(body || ''))) return false;
+    if (this.recovering) return true;
+    if (this.state !== 'ready') return false;
+    const now = Date.now();
+    this._recoveries = this._recoveries.filter((t) => now - t < 10 * 60 * 1000);
+    if (this._recoveries.length >= 3) {
+      this._setState('error', 'GPU エラーが繰り返し発生しています。サーバーを停止し、別のデバイスを選択してください。');
+      return false;
+    }
+    this._recoveries.push(now);
+    this.recovering = true;
+    this.logger.warn('GPU エラー (DEVICE_LOST) を検出したため、TTS サーバーを自動で再起動します。');
+    this.restart()
+      .catch((err) => this.logger.error(`自動再起動に失敗しました: ${err.message}`))
+      .finally(() => { this.recovering = false; });
+    return true;
   }
 
   getServerDir(cfg = this.configManager.get()) {
@@ -230,7 +256,8 @@ class ServerManager extends EventEmitter {
       IRODORI_MAX_CONCURRENT_SYNTHESIS: '1',
       IRODORI_MAX_BATCH_SIZE: '1',
       IRODORI_SDPA_CUDNN: String(s.sdpaCudnn === '1' ? '1' : '0'),
-      IRODORI_EMPTY_CACHE_INTERVAL: String(
+      // iGPU (XPU) でキャッシュ解放を行うと GPU が DEVICE_LOST になり、以後すべて失敗するため常に無効
+      IRODORI_EMPTY_CACHE_INTERVAL: useIgpu ? '0' : String(
         Number.isFinite(Number(s.emptyCacheInterval)) ? Number(s.emptyCacheInterval) : 5
       ),
       IRODORI_ALLOW_NO_REF_VOICE: 'true',
@@ -698,6 +725,9 @@ class ServerManager extends EventEmitter {
     if (stopCount !== this._stopCount) return this.getStatus();
 
     const plan = this.resolveExecutionPlan(cfg, hw, null, sacInfo);
+    if (plan.activeBackend === 'wsl3' && sacInfo?.wsl3?.imageOutdated) {
+      this.logger.warn('WSL 3 コンテナイメージが古い版です。設定画面の「WSL 3 環境を自動セットアップ」で作り直してください。');
+    }
 
     this.activeBackend = plan.activeBackend;
     this.activeContainerName = plan.containerName || '';
@@ -869,7 +899,9 @@ class ServerManager extends EventEmitter {
         this.runWarmup().catch(() => {});
         return;
       }
-      const limitMs = this.bootPhase === 'downloading' ? DOWNLOAD_IDLE_LIMIT_MS : BOOT_IDLE_LIMIT_MS;
+      // WSL 3 の iGPU 版は、初回の GPU コンパイル中に数分間ログが止まる
+      const compiling = this.activeBackend === 'wsl3' && this.effectiveDevice === 'igpu';
+      const limitMs = compiling || this.bootPhase === 'downloading' ? DOWNLOAD_IDLE_LIMIT_MS : BOOT_IDLE_LIMIT_MS;
       if (Date.now() - this._lastActivityAt > limitMs) {
         const msg = `サーバー起動がタイムアウトしました（${limitMs / 60000}分間応答なし）。ログを確認してください。`;
         this.logger.error(msg);
@@ -946,7 +978,9 @@ class ServerManager extends EventEmitter {
 
   async restart() {
     await this.stop();
+    const stopCount = this._stopCount;
     await new Promise((r) => setTimeout(r, 400));
+    if (stopCount !== this._stopCount) return this.getStatus(); // 待機中に停止された
     return this.start();
   }
 }
