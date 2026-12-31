@@ -134,7 +134,6 @@ function selectVulkanDevice(vulkanDevices, targetKind, preferredName = '') {
 function buildRecommendation(hw) {
   const hasDgpu = hw.dgpus.length > 0;
   const hasIgpu = hw.igpus.length > 0;
-  const hasNpu = hw.npus.length > 0;
 
   if (hasDgpu && hasIgpu) {
     return {
@@ -154,12 +153,6 @@ function buildRecommendation(hw) {
       message: `iGPU (${hw.igpus[0].name}) を speech.cpp (Vulkan) で利用する構成がおすすめです。`,
     };
   }
-  if (hasNpu) {
-    return {
-      device: 'cpu',
-      message: `NPU (${hw.npus[0].name}) を検出しましたが、現在は標準対応外のため CPU またはカスタム NPU ランタイム設定が必要です。`,
-    };
-  }
   return {
     device: 'cpu',
     message: '専用/内蔵GPUが検出できなかったため、CPU モード（speech.cpp 推奨）を利用します。',
@@ -172,15 +165,14 @@ function buildRecommendation(hw) {
 function queryWindowsHardware() {
   return new Promise((resolve) => {
     if (process.platform !== 'win32') {
-      resolve({ dgpus: [], igpus: [], npus: [] });
+      resolve({ dgpus: [], igpus: [] });
       return;
     }
 
     const psScript = [
       '$ErrorActionPreference = "SilentlyContinue"',
       '$gpus = @(Get-CimInstance Win32_VideoController | Select-Object Name, AdapterCompatibility, PNPDeviceID)',
-      '$npus = @(Get-PnpDevice -PresentOnly | Where-Object { $_.Class -eq "ComputeAccelerator" -or $_.FriendlyName -match "NPU|Neural|AI Boost|XDNA|IPU|Hexagon" } | Select-Object FriendlyName, Manufacturer, Status, Class)',
-      '@{ gpus = $gpus; npus = $npus } | ConvertTo-Json -Depth 4 -Compress',
+      '@{ gpus = $gpus } | ConvertTo-Json -Depth 4 -Compress',
     ].join('; ');
 
     execFile(
@@ -189,13 +181,12 @@ function queryWindowsHardware() {
       { timeout: 8000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout) => {
         if (err || !stdout || !stdout.trim()) {
-          resolve({ dgpus: [], igpus: [], npus: [] });
+          resolve({ dgpus: [], igpus: [] });
           return;
         }
         try {
           const parsed = JSON.parse(stdout.trim());
           const rawGpus = Array.isArray(parsed.gpus) ? parsed.gpus : (parsed.gpus ? [parsed.gpus] : []);
-          const rawNpus = Array.isArray(parsed.npus) ? parsed.npus : (parsed.npus ? [parsed.npus] : []);
 
           const dgpus = [];
           const igpus = [];
@@ -215,22 +206,9 @@ function queryWindowsHardware() {
             }
           }
 
-          const npus = [];
-          const seenNpu = new Set();
-          for (const n of rawNpus) {
-            const name = String(n.FriendlyName || '').trim();
-            if (!name || seenNpu.has(name.toLowerCase())) continue;
-            seenNpu.add(name.toLowerCase());
-            npus.push({
-              name,
-              vendor: String(n.Manufacturer || '').trim(),
-              status: String(n.Status || 'OK').trim(),
-            });
-          }
-
-          resolve({ dgpus, igpus, npus });
+          resolve({ dgpus, igpus });
         } catch {
-          resolve({ dgpus: [], igpus: [], npus: [] });
+          resolve({ dgpus: [], igpus: [] });
         }
       }
     );
@@ -290,7 +268,6 @@ class HardwareDetector {
       platform: process.platform,
       dgpus: winHw.dgpus,
       igpus: winHw.igpus,
-      npus: winHw.npus,
       vulkanDevices,
       detectedAt: new Date().toISOString(),
     };

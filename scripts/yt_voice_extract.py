@@ -184,7 +184,7 @@ def main() -> int:
     parser.add_argument("--output", required=True, help="出力WAVファイルパス")
     parser.add_argument("--start", type=float, default=0.0, help="開始秒")
     parser.add_argument("--duration", type=float, default=45.0, help="取得する長さ（秒）")
-    parser.add_argument("--max-clip", type=int, default=20, help="最終参照音声の最大秒数")
+    parser.add_argument("--max-clip", type=int, default=30, help="最終参照音声の最大秒数")
     parser.add_argument("--remove-bgm", action="store_true", help="BGM・雑音を除去する")
     parser.add_argument("--ffmpeg", default=None, help="ffmpeg 実行パス")
     args = parser.parse_args()

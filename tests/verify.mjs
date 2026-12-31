@@ -14,12 +14,13 @@ const { classifyGpu, parseSpeechDevicesOutput, selectVulkanDevice } = require('.
 const {
   parseSacRegistryOutput,
   detectSacBlockError,
+  detectSacExitCode,
   parseWslcVersion,
   parseWslcImagesJson,
 } = require('../src/sac-detector.js');
 const { ServerManager } = require('../src/server-manager.js');
 const { TtsClient, preprocessText } = require('../src/tts-client.js');
-const { AudioPlayer } = require('../src/audio-player.js');
+const { AudioPlayer, prepareWav } = require('../src/audio-player.js');
 const { YoutubeExtractor, isValidYoutubeUrl } = require('../src/youtube-extractor.js');
 const { WebServer } = require('../src/web-server.js');
 const plugin = require('../plugin.js');
@@ -134,8 +135,8 @@ try {
     assert.equal(selectVulkanDevice(parsed, 'cpu')?.id, 'CPU');
   });
 
-  // 4. ServerManager: 環境変数生成 & dGPU/iGPU/NPU/CPU 実行プラン解決
-  await test('server-manager: buildEnv & resolveExecutionPlan (dGPU/iGPU/NPU/CPU)', () => {
+  // 4. ServerManager: 環境変数生成 & dGPU/iGPU/CPU 実行プラン解決
+  await test('server-manager: buildEnv & resolveExecutionPlan (dGPU/iGPU/CPU)', () => {
     const logger = new RingLogger(50);
     const cm = new ConfigManager({ pluginDir: path.join(tmpDir, 'sm') });
     const sm = new ServerManager({ pluginDir: path.join(tmpDir, 'sm'), configManager: cm, logger });
@@ -151,7 +152,6 @@ try {
     const hw = {
       dgpus: [{ name: 'NVIDIA GeForce RTX 5090', kind: 'dgpu' }],
       igpus: [{ name: 'Intel(R) Graphics', kind: 'igpu' }],
-      npus: [{ name: 'Intel(R) AI Boost', status: 'OK' }],
       vulkanDevices: [
         { id: 'Vulkan0', name: 'NVIDIA GeForce RTX 5090', kind: 'dgpu' },
         { id: 'Vulkan1', name: 'Intel(R) Graphics', kind: 'igpu' },
@@ -172,19 +172,10 @@ try {
     assert.equal(planIgpu.effectiveDevice, 'igpu');
     assert.ok(planIgpu.args.includes('--device') && planIgpu.args.includes('Vulkan1'));
 
-    const npuCfg = cm.update({ server: { computeDevice: 'npu', npuFallback: 'igpu', npuExternalUrl: '', npuCommand: '' } }).config;
-    const planNpuFb = sm.resolveExecutionPlan(npuCfg, hw, bothInstalled);
-    assert.equal(planNpuFb.fallbackUsed, true);
-    assert.equal(planNpuFb.effectiveDevice, 'igpu');
-    assert.equal(planNpuFb.activeBackend, 'speech-cpp');
+    // 廃止した NPU 設定が保存されていても自動選択として扱う
+    assert.equal(cm.update({ server: { computeDevice: 'npu' } }).config.server.computeDevice, 'auto');
 
-    const npuExtCfg = cm.update({ server: { computeDevice: 'npu', npuExternalUrl: 'http://127.0.0.1:18090' } }).config;
-    const planNpuExt = sm.resolveExecutionPlan(npuExtCfg, hw, bothInstalled);
-    assert.equal(planNpuExt.activeBackend, 'custom-npu');
-    assert.equal(planNpuExt.fallbackUsed, false);
-    assert.equal(planNpuExt.externalUrl, 'http://127.0.0.1:18090');
-
-    const cpuCfg = cm.update({ server: { backend: 'auto', computeDevice: 'cpu', npuExternalUrl: '' } }).config;
+    const cpuCfg = cm.update({ server: { backend: 'auto', computeDevice: 'cpu' } }).config;
     const planCpu = sm.resolveExecutionPlan(cpuCfg, hw, bothInstalled);
     assert.equal(planCpu.activeBackend, 'speech-cpp');
     assert.equal(planCpu.effectiveDevice, 'cpu');
@@ -240,7 +231,7 @@ try {
     const ap = new AudioPlayer({ pluginDir: wsDir, configManager: cm, ttsClient: tc, serverManager: sm, logger });
     const yt = new YoutubeExtractor({ pluginDir: wsDir, configManager: cm, logger });
     const fakeHwDetector = {
-      getCached: () => ({ dgpus: [{ name: 'RTX 5090' }], igpus: [{ name: 'Intel Graphics' }], npus: [{ name: 'Intel AI Boost' }], vulkanDevices: [] }),
+      getCached: () => ({ dgpus: [{ name: 'RTX 5090' }], igpus: [{ name: 'Intel Graphics' }], vulkanDevices: [] }),
       detectHardware: async () => fakeHwDetector.getCached(),
     };
     const fakeSacDetector = {
@@ -269,7 +260,6 @@ try {
       assert.equal((await fetch(`${base}/`)).status, 200);
       assert.equal((await fetch(`${base}/player.html`)).status, 200);
       const statusJson = await (await fetch(`${base}/api/status`)).json();
-      assert.equal(statusJson.hardware.npus[0].name, 'Intel AI Boost');
       assert.equal(statusJson.sac.sac.state, 'on');
 
       const sacJson = await (await fetch(`${base}/api/sac`)).json();
@@ -399,7 +389,7 @@ try {
     const logger = new RingLogger(20);
     const cm = new ConfigManager({ pluginDir: path.join(tmpDir, 'wsl3-sm') });
     const sm = new ServerManager({ pluginDir: path.join(tmpDir, 'wsl3-sm'), configManager: cm, logger });
-    const hw = { dgpus: [{ name: 'NVIDIA GeForce RTX 5090' }], igpus: [], npus: [], vulkanDevices: [] };
+    const hw = { dgpus: [{ name: 'NVIDIA GeForce RTX 5090' }], igpus: [], vulkanDevices: [] };
     const sacOnReady = {
       sac: { state: 'on' },
       wsl3: { available: true, wslcPath: 'C:\\Program Files\\WSL\\wslc.exe', imageBuilt: true },
@@ -425,6 +415,128 @@ try {
     assert.equal(ytCmd.mode, 'wsl3');
     assert.ok(ytCmd.args.includes('/opt/extractor-venv/bin/python'));
     assert.ok(ytCmd.args.includes('/app/voices/my_voice.wav'));
+  });
+
+  // 9. 再生経路（実際の PowerShell ワーカーで無音WAVを再生する）
+  await test('audio-player: 音量適用・開始/停止・古い応答との照合', async () => {
+    const wav = Buffer.concat([makeDummyWav().subarray(0, 44), Buffer.alloc(48000 * 2)]);
+    wav.writeUInt32LE(36 + 48000 * 2, 4);
+    wav.writeUInt32LE(48000 * 2, 40);
+    wav.writeInt16LE(1000, 44);
+    const prepared = prepareWav(wav, 0.5);
+    assert.equal(prepared.buffer.readInt16LE(44), 500);
+    assert.equal(prepared.durationMs, 2000);
+    assert.throws(() => prepareWav(Buffer.from('garbage'), 1));
+    if (process.platform !== 'win32') return;
+
+    const cm = new ConfigManager({ pluginDir: path.join(tmpDir, 'ap') });
+    const ap = new AudioPlayer({ pluginDir: process.cwd(), configManager: cm, ttsClient: null, logger: new RingLogger(20) });
+    const silent = Buffer.from(wav).fill(0, 44);
+    try {
+      let started = false;
+      const playing = ap._playOnPc(silent, 1, () => {
+        started = true;
+        ap._sendWorkerCommand({ action: 'stop' });
+      });
+      await playing;
+      assert.equal(started, true);
+      // 停止中の stop は、次の再生を途中で終わらせない
+      ap._sendWorkerCommand({ action: 'stop' });
+      const t0 = Date.now();
+      await ap._playOnPc(silent, 1);
+      assert.ok(Date.now() - t0 >= 1900);
+    } finally {
+      ap.destroy();
+    }
+  });
+
+  await test('audio-player: 合成中のクリア・起動待ち・無制限キュー・初動評価', async () => {
+    const cm = new ConfigManager({ pluginDir: path.join(tmpDir, 'ap2') });
+    const server = { state: 'starting', activeBackend: 'wsl3', getBaseUrl: () => '' };
+    const ttsClient = { synthesize: () => new Promise((r) => setTimeout(() => r({ buffer: makeDummyWav(), synthMs: 50 }), 50)) };
+    const ap = new AudioPlayer({ pluginDir: tmpDir, configManager: cm, ttsClient, serverManager: server, logger: new RingLogger(50) });
+    let played = 0;
+    ap._playOnPc = async (_b, _v, onStarted) => { played += 1; onStarted(); };
+
+    for (let i = 0; i < 12; i++) ap.enqueue(`コメント${i}`);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(played, 0);
+    server.state = 'ready';
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal(played, 12);
+    assert.equal(ap.getLatencyStats().initialCount, 1);
+
+    ap.enqueue('消去対象');
+    setTimeout(() => ap.clearQueue(), 20);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(played, 12);
+    ap.destroy();
+  });
+
+  // 10. ローカルAPIの保護と、SSE接続中の停止
+  await test('web-server: 他サイトからの操作を拒否・SSE接続中でも停止できる', async () => {
+    const dir = path.join(tmpDir, 'sec');
+    const logger = new RingLogger(20);
+    const cm = new ConfigManager({ pluginDir: dir, initialData: { webPort: 18793 } });
+    const tc = new TtsClient({ voicesDir: path.join(dir, 'voices'), logger });
+    const sm = new ServerManager({ pluginDir: dir, configManager: cm, logger, ttsClient: tc });
+    const ap = new AudioPlayer({ pluginDir: dir, configManager: cm, ttsClient: tc, serverManager: sm, logger });
+    const ws = new WebServer({ pluginDir: dir, configManager: cm, serverManager: sm, ttsClient: tc, audioPlayer: ap, logger });
+    const base = await ws.start();
+    const post = (headers) => fetch(`${base}/api/config`, {
+      method: 'POST', headers, body: JSON.stringify({ server: { speechExePath: 'evil.exe' } }),
+    });
+    assert.equal((await post({ Origin: 'https://evil.example', 'Content-Type': 'text/plain' })).status, 403);
+    assert.equal((await post({ Origin: 'null', 'Content-Type': 'text/plain' })).status, 403);
+    assert.equal(cm.get().server.speechExePath, '');
+    assert.equal((await post({ Origin: base, 'Content-Type': 'application/json' })).status, 200);
+    const rebound = await new Promise((resolve) => {
+      http.get(`${base}/api/config`, { headers: { Host: 'evil.example' } }, (res) => { res.resume(); resolve(res.statusCode); });
+    });
+    assert.equal(rebound, 403);
+
+    const sse = await fetch(`${base}/api/player/events`);
+    sse.body.getReader().read().catch(() => {});
+    const t0 = Date.now();
+    await ws.stop();
+    assert.ok(Date.now() - t0 < 1000);
+    ap.destroy();
+  });
+
+  await test('server-manager: 二重起動の防止・検出中の停止で起動を中止', async () => {
+    const dir = path.join(tmpDir, 'race');
+    const cm = new ConfigManager({ pluginDir: dir, initialData: { ttsPort: mockTtsPort, warmupOnStart: false } });
+    let detections = 0;
+    const hardwareDetector = {
+      getCached: () => null,
+      detectHardware: () => { detections += 1; return new Promise((r) => setTimeout(() => r(null), 80)); },
+    };
+    const sm = new ServerManager({ pluginDir: dir, configManager: cm, logger: new RingLogger(20), hardwareDetector });
+    const first = sm.start();
+    assert.equal(sm.start(), first);
+    sm.stopSync();
+    await first;
+    assert.equal(sm.state, 'stopped');
+    assert.equal(detections, 1);
+    await sm.start();
+    assert.equal(sm.state, 'ready');
+  });
+
+  await test('回帰: 絵文字の切り詰め・PDDのsteps・speech.cppの声・SAC検知', () => {
+    assert.equal(preprocessText(`${'あ'.repeat(79)}👨‍👩‍👧😀`, DEFAULT_CONFIG), `${'あ'.repeat(79)}👨‍👩‍👧、以下略`);
+
+    const tc = new TtsClient({ voicesDir: path.join(tmpDir, 'voices-reg'), logger: new RingLogger(5) });
+    tc.saveVoiceFile('me', makeDummyWav(), '.mp3');
+    const cfg = { ...DEFAULT_CONFIG, voice: 'me', numSteps: 4, server: { ...DEFAULT_CONFIG.server, speechModel: 'irodori-tts-v5-pdd2' } };
+    const payload = tc.buildSpeechPayload('テスト', cfg, {}, 'speech-cpp');
+    assert.equal(payload.voice, 'none');
+    assert.equal('steps' in payload, false);
+    assert.equal(tc.buildSpeechPayload('テスト', cfg, {}, 'wsl3').voice, 'me');
+
+    assert.equal(detectSacBlockError('INFO: 127.0.0.1:4551 - "POST /v1/audio/speech"').blocked, false);
+    assert.equal(detectSacBlockError('(os error 4551)').blocked, true);
+    assert.equal(detectSacExitCode(3236495362).blocked, true); // 0xC0E90002
+    assert.equal(detectSacExitCode(1).blocked, false);
   });
 } finally {
   mockTtsServer.close();

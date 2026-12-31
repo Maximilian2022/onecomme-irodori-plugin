@@ -118,7 +118,7 @@ jobs:
 
           ### 主な機能
           - **Windows SAC（Smart App Control）対策**：WSL 3（\`wslc.exe\`）コンテナモードで Docker 不要・SAC を切らずに動作
-          - **dGPU / iGPU / NPU（実験的）選択**：重いゲーム＋OBS配信中でも負荷を分散可能
+          - **dGPU / iGPU / CPU 選択**：重いゲーム＋OBS配信中でも負荷を分散可能
           - **1秒以内レスポンス最適化**：\`Irodori-TTS-v5-Small-MF\` ＋ \`Semantic-DACVAE-Japanese-32dim-Fast-Decoder\`、起動時ウォームアップ、先読み並列合成、\`.voice.gguf\` キャッシュ、レイテンシ計測表示
           - **3通りの声登録**：音声ファイル D&D / マイク録音 / YouTube URL からの BGM・雑音 AI 除去自動登録
           - **2つの連携モード**：プラグイン完結モード（PC / OBSブラウザソース） & わんコメ v9 OpenAI TTS 連携モード

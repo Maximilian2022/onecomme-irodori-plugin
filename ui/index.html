@@ -44,7 +44,7 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="voice">🎙️ 声の設定</button>
       <button class="tab" data-tab="integration">🔌 わんコメ・OBS連携</button>
-      <button class="tab" data-tab="performance">⚡ 省負荷・GPU / NPU</button>
+      <button class="tab" data-tab="performance">⚡ 省負荷・GPU</button>
       <button class="tab" data-tab="logs">📋 ログ・診断</button>
     </nav>
 
@@ -82,7 +82,7 @@
             <!-- 方法B：マイク録音 -->
             <div class="subcard">
               <h3>🎤 その場でマイク録音</h3>
-              <p class="muted small">BGMを止めて、静かな場所で10〜20秒ほど自然に話してください。</p>
+              <p class="muted small">BGMを止めて、静かな場所で30秒ほど自然に話してください（短いと声の似かたが落ちます）。</p>
               <label class="field">
                 <span>登録名</span>
                 <input type="text" id="rec-voice-name" value="my_voice" />
@@ -123,7 +123,7 @@
                 </label>
                 <label class="field">
                   <span>最終最大長 (秒)</span>
-                  <input type="number" id="yt-max-clip" value="20" min="5" max="60" />
+                  <input type="number" id="yt-max-clip" value="30" min="5" max="60" />
                 </label>
               </div>
               <label class="checkbox-row">
@@ -270,8 +270,8 @@
               <input type="number" id="cfg-max-text-length" min="10" max="500" value="80" />
             </label>
             <label class="field">
-              <span>待機キュー上限（超過時は古いものをスキップ）</span>
-              <input type="number" id="cfg-max-queue-size" min="1" max="50" value="5" />
+              <span>待機キュー上限（0 = 無制限・全て読み上げる）</span>
+              <input type="number" id="cfg-max-queue-size" min="0" max="500" value="0" />
             </label>
             <label class="field">
               <span>応答目標時間 (ms)</span>
@@ -293,7 +293,7 @@
             </label>
             <label class="checkbox-row">
               <input type="checkbox" id="cfg-fallback" />
-              <span>サーバー停止中・起動中はわんコメ標準の読み上げに一時退避する</span>
+              <span>サーバー停止中・起動中はわんコメ標準の読み上げに一時退避する（OFF: 起動中のコメントは準備完了後に読み上げ）</span>
             </label>
           </div>
           <div class="actions-row">
@@ -302,7 +302,7 @@
         </div>
       </section>
 
-      <!-- タブ3：省負荷・GPU / NPU -->
+      <!-- タブ3：省負荷・GPU -->
       <section class="tab-panel" id="tab-performance">
         <div class="card sac-card">
           <div class="card-head">
@@ -347,7 +347,7 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>検出されたハードウェア（dGPU / iGPU / NPU）</h2>
+            <h2>検出されたハードウェア（dGPU / iGPU）</h2>
             <button class="btn btn-sm" id="btn-refresh-hw">🔄 再検出</button>
           </div>
           <div id="hw-list" class="hw-grid"></div>
@@ -362,7 +362,6 @@
             <button class="btn btn-primary" id="preset-wsl3">🛡️ SAC完全対応・WSL 3 モード（推奨）</button>
             <button class="btn" id="preset-igpu">🎮 ゲーム優先（iGPU Vulkan・dGPU負荷0%）</button>
             <button class="btn" id="preset-dgpu">⚡ 最速1秒以内（dGPU + Fast-Decoder CPU）</button>
-            <button class="btn" id="preset-npu">🧠 NPU（実験的・自動フォールバック付）</button>
             <button class="btn" id="preset-cpu">💻 CPU のみ（省電力）</button>
           </div>
         </div>
@@ -395,45 +394,12 @@
               </div>
             </label>
             <label class="radio-card">
-              <input type="radio" name="computeDevice" value="npu" />
-              <div>
-                <strong>NPU（実験的）</strong>
-                <p class="muted small" id="desc-npu">現在は専用OpenVINO/ONNXランタイム未設定時、下のフォールバック先で安全に起動します。</p>
-              </div>
-            </label>
-            <label class="radio-card">
               <input type="radio" name="computeDevice" value="cpu" />
               <div>
                 <strong>CPU のみ</strong>
                 <p class="muted small">GPUを一切使わずに動作させます（speech.cpp 推奨）。</p>
               </div>
             </label>
-          </div>
-
-          <div id="npu-options-box" class="info-box hidden">
-            <h3>🧠 NPU 設定（実験的）</h3>
-            <p class="muted small">
-              現在、公式 <code>Irodori-TTS-Server</code> と <code>speech.cpp</code> は Windows NPU のネイティブ推論に未対応です。
-              将来の OpenVINO / ONNX-NPU 互換サーバーを指定しない場合、選択したフォールバック先へ自動で切り替わります。
-            </p>
-            <div class="grid-3">
-              <label class="field">
-                <span>未対応時のフォールバック先</span>
-                <select id="cfg-npu-fallback">
-                  <option value="igpu">iGPU（Vulkan・おすすめ）</option>
-                  <option value="cpu">CPU</option>
-                  <option value="dgpu">dGPU（CUDA）</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>外部NPU互換サーバーURL（任意）</span>
-                <input type="url" id="cfg-npu-url" placeholder="例: http://127.0.0.1:18090" />
-              </label>
-              <label class="field">
-                <span>カスタムNPU起動コマンド（任意）</span>
-                <input type="text" id="cfg-npu-command" placeholder="例: C:\npu-tts\server.exe --port 18088" />
-              </label>
-            </div>
           </div>
 
           <div class="row-2" style="margin-top: 14px;">
@@ -484,7 +450,7 @@
             <label class="field">
               <span>デコーダー実行デバイス</span>
               <select id="cfg-codec-device">
-                <option value="cpu">CPU（超省VRAM・15.8ms高速・推奨）</option>
+                <option value="cpu">CPU（省VRAM・推奨）</option>
                 <option value="auto">自動</option>
                 <option value="cuda">CUDA（GPU）</option>
               </select>

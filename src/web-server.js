@@ -9,6 +9,7 @@ const { sanitizeVoiceId } = require('./utils');
 
 const MAX_JSON_BODY = 20 * 1024 * 1024;
 const MAX_BINARY_BODY = 100 * 1024 * 1024;
+const LOCAL_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i;
 
 /**
  * プラグイン設定UI・OBSプレイヤー・OpenAI互換プロキシを提供するローカルHTTPサーバー
@@ -49,9 +50,15 @@ class WebServer {
   }
 
   /**
-   * speech-cpp 稼働時にボイス一覧が変わったら自動で再起動して --add-voice に反映する
+   * ボイスの登録・削除・切替を稼働中のサーバーへ反映する
+   * - speech-cpp: 再起動して --add-voice に反映する
+   * - それ以外: 参照音声を先に変換させ、切替直後の1通目の遅延を防ぐ
    */
-  _maybeReloadSpeechVoices() {
+  _onVoicesChanged() {
+    if (this.serverManager && this.serverManager.activeBackend !== 'speech-cpp') {
+      this.serverManager.warmupVoice();
+      return;
+    }
     if (
       this.serverManager &&
       this.serverManager.activeBackend === 'speech-cpp' &&
@@ -109,19 +116,37 @@ class WebServer {
     if (!this.server) return;
     const srv = this.server;
     this.server = null;
-    await new Promise((resolve) => srv.close(() => resolve()));
+    await new Promise((resolve) => {
+      srv.close(() => resolve());
+      // SSE（OBSプレイヤー）は自分からは切れないため、明示的に切断する
+      srv.closeAllConnections();
+    });
     this.logger.info('設定UIサーバーを停止しました。');
   }
 
   _setCors(req, res) {
     const origin = req.headers.origin;
-    if (origin && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) {
+    if (origin && LOCAL_ORIGIN.test(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
     } else if (!origin) {
       res.setHeader('Access-Control-Allow-Origin', 'http://127.0.0.1');
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+
+  /**
+   * 他サイトのページからの操作（CSRF）と DNS リバインディングを拒否する。
+   * 設定APIは起動コマンドも変更できるため、ローカル以外からの要求は受け付けない。
+   */
+  _isTrustedRequest(req, pathname) {
+    const local = /^(127\.0\.0\.1|localhost)(:\d+)?$/i;
+    if (!local.test(String(req.headers.host || ''))) return false;
+    // 音声合成だけの OpenAI 互換 API は、わんコメ本体の画面（独自 Origin）からも呼ばれる
+    if (pathname.startsWith('/v1/')) return true;
+    const origin = req.headers.origin;
+    if (origin) return LOCAL_ORIGIN.test(origin);
+    return req.method === 'GET' || req.headers['sec-fetch-site'] !== 'cross-site';
   }
 
   _sendJson(res, status, data) {
@@ -177,15 +202,18 @@ class WebServer {
   }
 
   async _handleRequest(req, res) {
+    const parsed = new URL(req.url || '/', this.getBaseUrl());
+    const pathname = parsed.pathname;
+    if (!this._isTrustedRequest(req, pathname)) {
+      return this._sendJson(res, 403, { error: 'このPC以外、または他のサイトからのアクセスは許可されていません。' });
+    }
+
     this._setCors(req, res);
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
       return;
     }
-
-    const parsed = new URL(req.url || '/', this.getBaseUrl());
-    const pathname = parsed.pathname;
 
     // 静的UIファイル
     if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
@@ -205,7 +233,7 @@ class WebServer {
     if (req.method === 'GET' && pathname === '/api/hardware') {
       const force = parsed.searchParams.get('refresh') === '1';
       if (!this.hardwareDetector) {
-        return this._sendJson(res, 200, { dgpus: [], igpus: [], npus: [], vulkanDevices: [], recommended: null });
+        return this._sendJson(res, 200, { dgpus: [], igpus: [], vulkanDevices: [], recommended: null });
       }
       const hw = await this.hardwareDetector.detectHardware({
         speechExePath: this.serverManager.getSpeechExePath(),
@@ -305,7 +333,11 @@ class WebServer {
     }
     if (req.method === 'POST' && pathname === '/api/config') {
       const body = await this._readJson(req);
+      const prevVoice = this.configManager.get().voice;
       const { config, needsRestart } = this.configManager.update(body);
+      if (config.voice !== prevVoice && this.serverManager.activeBackend !== 'speech-cpp') {
+        this.serverManager.warmupVoice();
+      }
       this.logger.info(`設定を保存しました（サーバー再起動必要=${needsRestart}）`);
       return this._sendJson(res, 200, { config, needsRestart });
     }
@@ -359,7 +391,7 @@ class WebServer {
         this.configManager.update({ voice: saved.id });
       }
       this.logger.info(`ボイスを登録しました: ${saved.filename} (${saved.size} bytes)`);
-      this._maybeReloadSpeechVoices();
+      this._onVoicesChanged();
       return this._sendJson(res, 200, {
         voice: saved,
         voices: this.ttsClient.listVoices(),
@@ -394,7 +426,7 @@ class WebServer {
         this.configManager.update({ voice: rest[0] ? rest[0].id : '' });
       }
       this.logger.info(`ボイスを削除しました: ${rawId}`);
-      this._maybeReloadSpeechVoices();
+      this._onVoicesChanged();
       return this._sendJson(res, 200, {
         deleted: true,
         voices: this.ttsClient.listVoices(),
@@ -414,7 +446,7 @@ class WebServer {
           removeBgm: body.removeBgm !== false,
           maxClipSec: body.maxClipSec,
           autoSelect: body.autoSelect !== false,
-          onComplete: () => this._maybeReloadSpeechVoices(),
+          onComplete: () => this._onVoicesChanged(),
         });
         return this._sendJson(res, 202, { job });
       } catch (err) {

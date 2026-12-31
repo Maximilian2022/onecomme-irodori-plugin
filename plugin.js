@@ -221,14 +221,16 @@ const plugin = {
       return text;
     }
 
-    // プラグイン完結モード：TTSサーバーが稼働中なら自前キューへ投入し、本体読み上げを抑止
-    if (runtime.serverManager.state === 'ready') {
+    // プラグイン完結モード：自前キューへ投入し、本体読み上げを抑止する。
+    // 起動中に届いた分もキューに積み、準備ができ次第読み上げる
+    const { state } = runtime.serverManager;
+    if (state === 'ready' || (state === 'starting' && !cfg.fallbackToOneComme)) {
       runtime.audioPlayer.enqueue(speechText);
       return false;
     }
 
-    // サーバー未準備・起動中の場合
-    if (cfg.fallbackToOneComme) {
+    // 起動に失敗している場合は、コメントが無言で消えないよう設定によらず本体へ任せる
+    if (cfg.fallbackToOneComme || state === 'error' || state === 'not_installed') {
       return text;
     }
     return false;

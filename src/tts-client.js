@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { sanitizeVoiceId, ensureDir, safeUnlink } = require('./utils');
+const { isFixedStepModel } = require('./config');
 
 // Irodori-TTS-Server がスキャン可能な拡張子一覧
 const SUPPORTED_VOICE_EXTS = new Set([
@@ -21,6 +22,8 @@ const AUDIO_MIME_TYPES = {
   '.aac': 'audio/aac',
   '.webm': 'audio/webm',
 };
+
+const graphemeSegmenter = new Intl.Segmenter('ja', { granularity: 'grapheme' });
 
 /**
  * 読み上げテキストを配信向けに前処理する
@@ -41,7 +44,9 @@ function preprocessText(rawText, cfg) {
 
   const maxLen = Math.max(10, Number(cfg.maxTextLength) || 80);
   if (text.length > maxLen) {
-    text = `${text.slice(0, maxLen)}、以下略`;
+    // 絵文字や結合文字の途中で切らないよう、見た目の1文字単位で数える
+    const chars = Array.from(graphemeSegmenter.segment(text), (x) => x.segment);
+    if (chars.length > maxLen) text = `${chars.slice(0, maxLen).join('')}、以下略`;
   }
   return text;
 }
@@ -128,8 +133,9 @@ class TtsClient {
     return true;
   }
 
-  resolveVoiceId(preferredVoice) {
-    const voices = this.listVoices();
+  resolveVoiceId(preferredVoice, activeBackend = 'irodori-server') {
+    // speech.cpp に登録できる参照音声は WAV のみ（server-manager の prepareSpeechVoiceArgs と同じ条件）
+    const voices = this.listVoices().filter((v) => activeBackend !== 'speech-cpp' || v.ext === '.wav');
     const wanted = String(preferredVoice || '').trim();
     if (wanted === 'none') return 'none';
     if (wanted && voices.some((v) => v.id === wanted)) return wanted;
@@ -143,7 +149,7 @@ class TtsClient {
    * @param {string} text
    * @param {Object} cfg
    * @param {Object} [overrides]
-   * @param {'irodori-server'|'speech-cpp'|'custom-npu'} [activeBackend]
+   * @param {'irodori-server'|'speech-cpp'} [activeBackend]
    */
   buildSpeechPayload(text, cfg, overrides = {}, activeBackend = 'irodori-server') {
     const cleanText = overrides.skipPreprocess
@@ -159,7 +165,8 @@ class TtsClient {
       : cleanText;
 
     const voice = this.resolveVoiceId(
-      overrides.voice !== undefined ? overrides.voice : cfg.voice
+      overrides.voice !== undefined ? overrides.voice : cfg.voice,
+      activeBackend
     );
     const speed = Math.min(4.0, Math.max(0.25, Number(overrides.speed !== undefined ? overrides.speed : cfg.speed) || 1.0));
     const responseFormat = overrides.responseFormat || 'wav';
@@ -184,7 +191,8 @@ class TtsClient {
       if (seedEnabled && Number.isInteger(seedVal) && seedVal >= 0) {
         payload.seed = seedVal;
       }
-      if (Number.isInteger(numSteps) && numSteps > 0) {
+      // PDD 蒸留モデルはステップ数が固定で、steps を送ると拒否される
+      if (Number.isInteger(numSteps) && numSteps > 0 && !isFixedStepModel(cfg.server?.speechModel)) {
         payload.steps = numSteps;
       }
       return payload;

@@ -101,7 +101,7 @@ class YoutubeExtractor {
     return this.jobs.get(jobId) || null;
   }
 
-  startJob({ url, voiceId, startTime = '0:00', durationSec = 45, removeBgm = true, maxClipSec = 20, autoSelect = true, onComplete = null }) {
+  startJob({ url, voiceId, startTime = '0:00', durationSec = 45, removeBgm = true, maxClipSec = 30, autoSelect = true, onComplete = null }) {
     if (this.activeJobId) {
       const active = this.jobs.get(this.activeJobId);
       if (active && active.status === 'running') {
@@ -120,7 +120,7 @@ class YoutubeExtractor {
     }
 
     const duration = Math.max(5, Math.min(120, Math.round(Number(durationSec) || 45)));
-    const maxClip = Math.max(5, Math.min(60, Math.round(Number(maxClipSec) || 20)));
+    const maxClip = Math.max(5, Math.min(60, Math.round(Number(maxClipSec) || 30)));
     const safeVoiceId = sanitizeVoiceId(voiceId || `yt_${Date.now()}`);
 
     ensureDir(this.voicesDir);

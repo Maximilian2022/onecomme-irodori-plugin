@@ -9,7 +9,7 @@ const DEFAULT_CONFIG = {
   enabled: true,
   integrationMode: 'plugin', // 'plugin' | 'openai_tts'
   playbackTarget: 'pc', // 'pc' | 'browser' | 'both'
-  fallbackToOneComme: false,
+  fallbackToOneComme: true, // TTSサーバー停止中は、わんコメ標準の読み上げに任せる
   webPort: 18765,
   ttsHost: '127.0.0.1',
   ttsPort: 18088,
@@ -27,11 +27,11 @@ const DEFAULT_CONFIG = {
   numSteps: 0, // 0 の場合はモデルデフォルト（MF: 4ステップ / RF: 40ステップ）
   chunkingEnabled: false,
   maxTextLength: 80,
-  maxQueueSize: 5,
+  maxQueueSize: 0, // 0 = 無制限（全コメントを読み上げる）
   skipEmptyOrUrlOnly: true,
   server: {
     backend: 'auto', // 'auto' | 'wsl3' | 'irodori-server' | 'speech-cpp'
-    computeDevice: 'auto', // 'auto' | 'dgpu' | 'igpu' | 'npu' | 'cpu'
+    computeDevice: 'auto', // 'auto' | 'dgpu' | 'igpu' | 'cpu'
     preferredDeviceName: '',
     hfCheckpoint: 'Aratako/Irodori-TTS-v5-Small-MF',
     codecRepo: 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder',
@@ -41,9 +41,6 @@ const DEFAULT_CONFIG = {
     wsl3ContainerName: 'onecom-irodori-tts',
     wsl3HfVolume: 'onecom-irodori-hf',
     wsl3UseGpu: 'auto', // 'auto' | 'always' | 'never'
-    npuFallback: 'igpu', // 'igpu' | 'cpu' | 'dgpu'
-    npuExternalUrl: '', // 将来・外部 OpenVINO/ONNX-NPU 互換サーバーURL
-    npuCommand: '', // 将来のカスタムNPUサーバー起動コマンド
     modelDevice: 'auto', // 'auto' | 'cuda' | 'cpu'
     codecDevice: 'cpu', // 'cpu'（超省VRAM・15.8ms高速デコード）| 'auto' | 'cuda'
     modelPrecision: 'bf16', // 'bf16' | 'fp32'
@@ -158,6 +155,11 @@ const SPEECH_MODEL_PRESETS = [
   },
 ];
 
+/** ステップ数を変更できない蒸留モデル（PDD）かどうか */
+function isFixedStepModel(model) {
+  return /-pdd\d/i.test(String(model || ''));
+}
+
 // サーバー再起動が必要な設定キー
 function requiresServerRestart(prevCfg, nextCfg) {
   if (prevCfg.ttsHost !== nextCfg.ttsHost || prevCfg.ttsPort !== nextCfg.ttsPort) return true;
@@ -177,9 +179,6 @@ function requiresServerRestart(prevCfg, nextCfg) {
     'wsl3ContainerName',
     'wsl3HfVolume',
     'wsl3UseGpu',
-    'npuFallback',
-    'npuExternalUrl',
-    'npuCommand',
     'modelDevice',
     'codecDevice',
     'modelPrecision',
@@ -223,12 +222,12 @@ function normalizeConfig(raw) {
   merged.numSteps = Math.round(clampNumber(merged.numSteps, 0, 100, 0));
   merged.chunkingEnabled = Boolean(merged.chunkingEnabled);
   merged.maxTextLength = Math.round(clampNumber(merged.maxTextLength, 10, 500, 80));
-  merged.maxQueueSize = Math.round(clampNumber(merged.maxQueueSize, 1, 50, 5));
+  merged.maxQueueSize = Math.round(clampNumber(merged.maxQueueSize, 0, 500, 0));
   merged.skipEmptyOrUrlOnly = Boolean(merged.skipEmptyOrUrlOnly);
 
   const s = merged.server || {};
   s.backend = ['auto', 'wsl3', 'irodori-server', 'speech-cpp'].includes(s.backend) ? s.backend : 'auto';
-  s.computeDevice = ['auto', 'dgpu', 'igpu', 'npu', 'cpu'].includes(s.computeDevice)
+  s.computeDevice = ['auto', 'dgpu', 'igpu', 'cpu'].includes(s.computeDevice)
     ? s.computeDevice
     : 'auto';
   s.preferredDeviceName = String(s.preferredDeviceName || '').trim();
@@ -240,9 +239,6 @@ function normalizeConfig(raw) {
   s.wsl3ContainerName = String(s.wsl3ContainerName || 'onecom-irodori-tts').trim().replace(/[^a-zA-Z0-9_.\-]/g, '-');
   s.wsl3HfVolume = String(s.wsl3HfVolume || 'onecom-irodori-hf').trim().replace(/[^a-zA-Z0-9_.\-]/g, '-');
   s.wsl3UseGpu = ['auto', 'always', 'never'].includes(s.wsl3UseGpu) ? s.wsl3UseGpu : 'auto';
-  s.npuFallback = ['igpu', 'cpu', 'dgpu'].includes(s.npuFallback) ? s.npuFallback : 'igpu';
-  s.npuExternalUrl = String(s.npuExternalUrl || '').trim();
-  s.npuCommand = String(s.npuCommand || '').trim();
   s.modelDevice = ['auto', 'cuda', 'cpu'].includes(s.modelDevice) ? s.modelDevice : 'auto';
   s.codecDevice = ['auto', 'cuda', 'cpu'].includes(s.codecDevice) ? s.codecDevice : 'cpu';
   s.modelPrecision = ['bf16', 'fp32'].includes(s.modelPrecision) ? s.modelPrecision : 'bf16';
@@ -343,5 +339,6 @@ module.exports = {
   SPEECH_MODEL_PRESETS,
   normalizeConfig,
   requiresServerRestart,
+  isFixedStepModel,
   ConfigManager,
 };

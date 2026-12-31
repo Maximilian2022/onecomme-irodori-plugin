@@ -20,9 +20,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --no-cache-dir uv
 
 # Irodori-TTS-Server 本体セットアップ
-RUN git clone --depth 1 https://github.com/Aratako/Irodori-TTS-Server.git /app/server
+# サーバー側の uv.lock が固定する irodori-tts は既定の Fast Decoder 形式を読み込めない
+# (KeyError: 'metadata') ため、動作確認済みのコミットで上書きする
+ARG IRODORI_SERVER_COMMIT=4784b742
+ARG IRODORI_TTS_COMMIT=9e0141e005de46ca8142876872a5cf7fa39fab81
+RUN git clone https://github.com/Aratako/Irodori-TTS-Server.git /app/server \
+    && git -C /app/server checkout ${IRODORI_SERVER_COMMIT}
 WORKDIR /app/server
-RUN uv sync --python 3.12 --extra ${IRODORI_TTS_BACKEND}
+RUN uv sync --python 3.12 --extra ${IRODORI_TTS_BACKEND} \
+    && uv pip install --python .venv/bin/python --no-deps --reinstall-package irodori-tts \
+        "irodori-tts @ git+https://github.com/Aratako/Irodori-TTS.git@${IRODORI_TTS_COMMIT}"
 
 # YouTube 音声抽出・BGM除去環境（CPU版でGPU/VRAMを消費しない）
 RUN uv venv --python 3.12 /opt/extractor-venv \

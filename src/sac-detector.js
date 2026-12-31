@@ -5,9 +5,8 @@ const { execFile } = require('child_process');
 
 // Smart App Control (SAC) ブロックを示す代表的なエラーパターン
 const SAC_BLOCK_PATTERNS = [
-  /\b4551\b/i,
-  /WinError\s*4551/i,
-  /0xC0E90009/i,
+  /(?:WinError|os error|error code|エラー(?:コード)?)\s*[:=]?\s*4551\b/i,
+  /0xC0E9000[29]/i,
   /0x800711C7/i,
   /Application Control policy/i,
   /Smart App Control/i,
@@ -48,11 +47,22 @@ function detectSacBlockError(text) {
         blocked: true,
         matched: m[0],
         reason: `Windows の Smart App Control (SAC) により実行ファイル/ライブラリがブロックされました（検知: ${m[0]}）。`,
-        recommendation: 'SAC を無効化せず安全に利用するため、「省負荷・GPU / NPU」タブから「WSL 3 自動セットアップ」を実行し、WSL 3 モードへ切り替えてください。',
+        recommendation: 'SAC を無効化せず安全に利用するため、「省負荷・GPU」タブから「WSL 3 自動セットアップ」を実行し、WSL 3 モードへ切り替えてください。',
       };
     }
   }
   return { blocked: false, matched: '', reason: '', recommendation: '' };
+}
+
+/**
+ * プロセスの終了コードから SAC ブロックを検知する純粋関数
+ * （読み込む DLL がブロックされると、ログを出さずこのコードで即終了する）
+ * @param {number|null} code
+ */
+function detectSacExitCode(code) {
+  if (!Number.isInteger(code)) return detectSacBlockError('');
+  const hex = `0x${(code >>> 0).toString(16).toUpperCase()}`;
+  return detectSacBlockError(hex);
 }
 
 /**
@@ -246,6 +256,7 @@ module.exports = {
   resolveWslcPath,
   parseSacRegistryOutput,
   detectSacBlockError,
+  detectSacExitCode,
   parseWslcVersion,
   parseWslcImagesJson,
 };

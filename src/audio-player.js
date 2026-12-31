@@ -7,6 +7,47 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { safeUnlink, resolvePowerShellExe } = require('./utils');
 
+// 音声の末尾が出力バッファに残っている間に止めないための余白
+const PLAYBACK_TAIL_MS = 120;
+
+/**
+ * 16bit PCM WAV に音量を適用し、再生時間を求める
+ * @param {Buffer} wav
+ * @param {number} volume 0.0〜1.0
+ * @returns {{ buffer: Buffer, durationMs: number }}
+ */
+function prepareWav(wav, volume) {
+  if (wav.length < 12 || wav.toString('latin1', 0, 4) !== 'RIFF' || wav.toString('latin1', 8, 12) !== 'WAVE') {
+    throw new Error('WAV 形式ではない音声を受信しました。');
+  }
+  let format = 0;
+  let bits = 0;
+  let byteRate = 0;
+  let pos = 12;
+  while (pos + 8 <= wav.length) {
+    const chunkId = wav.toString('latin1', pos, pos + 4);
+    const start = pos + 8;
+    const size = wav.readUInt32LE(pos + 4);
+    if (chunkId === 'fmt ' && start + 16 <= wav.length) {
+      format = wav.readUInt16LE(start);
+      byteRate = wav.readUInt32LE(start + 8);
+      bits = wav.readUInt16LE(start + 14);
+    } else if (chunkId === 'data' && byteRate > 0) {
+      const end = Math.min(wav.length, start + size);
+      const buffer = Buffer.from(wav);
+      // 0xFFFE は WAVE_FORMAT_EXTENSIBLE（16bit なら中身は PCM）
+      if (volume < 1 && bits === 16 && (format === 1 || format === 0xfffe)) {
+        for (let i = start; i + 1 < end; i += 2) {
+          buffer.writeInt16LE(Math.round(buffer.readInt16LE(i) * volume), i);
+        }
+      }
+      return { buffer, durationMs: Math.ceil(((end - start) / byteRate) * 1000) };
+    }
+    pos = start + size + (size % 2);
+  }
+  throw new Error('WAV に音声データが含まれていません。');
+}
+
 /**
  * 2段パイプライン（先読み並列合成＋常駐再生ワーカー＋OBSブラウザソースSSE配信）と
  * レイテンシ計測（1秒以内目標トラッキング）を管理するクラス
@@ -42,8 +83,9 @@ class AudioPlayer {
     // 常駐PowerShell再生ワーカー
     this._psWorker = null;
     this._psBuffer = '';
-    this._psPendingResolve = null;
+    this._playback = null; // 再生中の1件 { id, onStarted, finish }
     this._destroyed = false;
+    this._generation = 0; // clearQueue のたびに増やし、合成中だった音声を破棄する
   }
 
   /**
@@ -94,14 +136,17 @@ class AudioPlayer {
     const last = this.latencyHistory[count - 1];
     const sumTotal = this.latencyHistory.reduce((acc, x) => acc + x.totalMs, 0);
     const sumSynth = this.latencyHistory.reduce((acc, x) => acc + x.synthMs, 0);
-    const okCount = this.latencyHistory.filter((x) => x.withinTarget).length;
+    // 1秒目標は「待ち行列が空のときの初動」で評価する（連投の順番待ちは対象外）
+    const initial = this.latencyHistory.filter((x) => !x.queued);
+    const okCount = initial.filter((x) => x.withinTarget).length;
     return {
       targetMs,
       count,
       last,
       avgTotalMs: Math.round(sumTotal / count),
       avgSynthMs: Math.round(sumSynth / count),
-      withinTargetRate: Math.round((okCount / count) * 100),
+      initialCount: initial.length,
+      withinTargetRate: initial.length > 0 ? Math.round((okCount / initial.length) * 100) : null,
       recent: this.latencyHistory.slice(-10),
     };
   }
@@ -109,7 +154,7 @@ class AudioPlayer {
   /**
    * レイテンシ記録を追加する（テストからも利用可能）
    */
-  recordLatency({ synthMs, queueWaitMs, totalMs, text }) {
+  recordLatency({ synthMs, queueWaitMs, totalMs, text, queued = false }) {
     const targetMs = Number(this.configManager.get().latencyTargetMs) || 1000;
     const entry = {
       at: new Date().toISOString(),
@@ -117,13 +162,14 @@ class AudioPlayer {
       synthMs: Math.round(synthMs),
       queueWaitMs: Math.round(queueWaitMs),
       totalMs: Math.round(totalMs),
+      queued: Boolean(queued),
       withinTarget: totalMs <= targetMs,
     };
     this.latencyHistory.push(entry);
     if (this.latencyHistory.length > this.maxHistory) {
       this.latencyHistory.splice(0, this.latencyHistory.length - this.maxHistory);
     }
-    const badge = entry.withinTarget ? 'OK' : 'OVER';
+    const badge = entry.queued ? '順番待ち' : (entry.withinTarget ? 'OK' : 'OVER');
     this.logger.info(
       `読み上げ開始レイテンシ [${badge}]: 合計 ${entry.totalMs}ms (合成 ${entry.synthMs}ms / 待機 ${entry.queueWaitMs}ms) 「${entry.text}」`
     );
@@ -135,8 +181,9 @@ class AudioPlayer {
     const cleaned = String(text || '').trim();
     if (!cleaned) return false;
 
-    const maxQueue = Math.max(1, Number(cfg.maxQueueSize) || 5);
-    while (this.pendingQueue.length + this.readyQueue.length >= maxQueue) {
+    // 0 は無制限（全コメントを読み上げる）
+    const maxQueue = Math.max(0, Number(cfg.maxQueueSize) || 0);
+    while (maxQueue > 0 && this.pendingQueue.length + this.readyQueue.length >= maxQueue) {
       const dropped = this.pendingQueue.length > 0 ? this.pendingQueue.shift() : this.readyQueue.shift();
       this.logger.warn(`キュー上限 (${maxQueue}) 超過のため古いコメントをスキップ: ${dropped.text.slice(0, 20)}`);
     }
@@ -146,6 +193,7 @@ class AudioPlayer {
       text: cleaned,
       overrides,
       enqueuedAt: Date.now(),
+      queued: this.synthesizing || this.playing || this.pendingQueue.length + this.readyQueue.length > 0,
     });
 
     this._kickSynth();
@@ -153,6 +201,7 @@ class AudioPlayer {
   }
 
   clearQueue() {
+    this._generation += 1;
     this.pendingQueue = [];
     this.readyQueue = [];
     this._sendWorkerCommand({ action: 'stop' });
@@ -173,12 +222,19 @@ class AudioPlayer {
           await new Promise((r) => setTimeout(r, 25));
           continue;
         }
+        // サーバー起動中に届いたコメントは捨てずに、準備ができ次第読み上げる
+        if (this.serverManager && this.serverManager.state === 'starting') {
+          await new Promise((r) => setTimeout(r, 100));
+          continue;
+        }
         const item = this.pendingQueue.shift();
+        const generation = this._generation;
         const cfg = this.configManager.get();
         const activeBackend = this.serverManager ? this.serverManager.activeBackend : 'irodori-server';
         const baseUrl = this.serverManager ? this.serverManager.getBaseUrl(cfg) : null;
         try {
           const result = await this.ttsClient.synthesize(item.text, cfg, item.overrides, activeBackend, baseUrl);
+          if (generation !== this._generation || this._destroyed) continue;
           if (!result || !result.buffer || result.buffer.length === 0) continue;
 
           this.readyQueue.push({
@@ -209,15 +265,20 @@ class AudioPlayer {
     try {
       while (this.readyQueue.length > 0 && !this._destroyed) {
         const item = this.readyQueue.shift();
-        const playStartAt = Date.now();
-        const totalMs = playStartAt - item.enqueuedAt;
-        const queueWaitMs = Math.max(0, totalMs - item.synthMs);
-        this.recordLatency({
-          synthMs: item.synthMs,
-          queueWaitMs,
-          totalMs,
-          text: item.text,
-        });
+        // 実際に音が出始めた時点で応答時間を記録する
+        let recorded = false;
+        const markStarted = () => {
+          if (recorded) return;
+          recorded = true;
+          const totalMs = Date.now() - item.enqueuedAt;
+          this.recordLatency({
+            synthMs: item.synthMs,
+            queueWaitMs: Math.max(0, totalMs - item.synthMs),
+            totalMs,
+            text: item.text,
+            queued: item.queued,
+          });
+        };
 
         const tasks = [];
         if (item.playbackTarget === 'browser' || item.playbackTarget === 'both') {
@@ -228,9 +289,10 @@ class AudioPlayer {
             contentType: item.contentType,
             volume: item.volume,
           });
+          if (item.playbackTarget === 'browser') markStarted();
         }
         if (item.playbackTarget === 'pc' || item.playbackTarget === 'both') {
-          tasks.push(this._playOnPc(item.buffer, item.volume));
+          tasks.push(this._playOnPc(item.buffer, item.volume, markStarted));
         }
 
         if (tasks.length > 0) {
@@ -285,17 +347,14 @@ class AudioPlayer {
       const lines = this._psBuffer.split(/\r?\n/);
       this._psBuffer = lines.pop() || '';
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed === 'DONE' || trimmed.startsWith('ERROR:')) {
-          if (trimmed.startsWith('ERROR:')) {
-            this.logger.warn(`[Player] ${trimmed}`);
-          }
-          if (this._psPendingResolve) {
-            const resolve = this._psPendingResolve;
-            this._psPendingResolve = null;
-            resolve();
-          }
-        }
+        const [, event, id, message] = line.trim().match(/^(STARTED|DONE|ERROR) (\S+) ?(.*)$/) || [];
+        if (!event) continue;
+        if (event === 'ERROR') this.logger.warn(`[Player] ${message}`);
+        // 中断済みの古い再生の応答で次の再生を終わらせないよう、IDで照合する
+        const current = this._playback;
+        if (!current || current.id !== id) continue;
+        if (event === 'STARTED') current.onStarted();
+        else current.finish();
       }
     });
 
@@ -304,24 +363,18 @@ class AudioPlayer {
       if (msg) this.logger.warn(`[Player] ${msg}`);
     });
 
-    worker.on('exit', () => {
+    const onGone = () => {
+      if (this._psWorker !== worker) return;
       this._psWorker = null;
-      if (this._psPendingResolve) {
-        const resolve = this._psPendingResolve;
-        this._psPendingResolve = null;
-        resolve();
-      }
-    });
-
+      if (this._playback) this._playback.finish();
+    };
+    worker.on('exit', onGone);
     worker.on('error', (err) => {
       this.logger.warn(`再生ワーカー起動エラー: ${err.message}`);
-      this._psWorker = null;
-      if (this._psPendingResolve) {
-        const resolve = this._psPendingResolve;
-        this._psPendingResolve = null;
-        resolve();
-      }
+      onGone();
     });
+    // 終了直後の書き込みで EPIPE が未処理例外になるのを防ぐ
+    worker.stdin.on('error', () => {});
 
     this._psWorker = worker;
     return worker;
@@ -337,37 +390,45 @@ class AudioPlayer {
     }
   }
 
-  async _playOnPc(wavBuffer, volume = 0.85) {
+  async _playOnPc(wavBuffer, volume = 0.85, onStarted = () => {}) {
     const worker = this._ensureWorker();
     if (!worker) return;
 
-    const tmpPath = path.join(os.tmpdir(), `onecom-irodori-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.wav`);
-    fs.writeFileSync(tmpPath, wavBuffer);
+    const level = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.85));
+    let prepared;
+    try {
+      prepared = prepareWav(wavBuffer, level);
+    } catch (err) {
+      this.logger.warn(`[Player] ${err.message}`);
+      return;
+    }
+
+    const id = crypto.randomUUID();
+    const tmpPath = path.join(os.tmpdir(), `onecom-irodori-${id}.wav`);
+    fs.writeFileSync(tmpPath, prepared.buffer);
 
     try {
       await new Promise((resolve) => {
-        const safetyTimer = setTimeout(() => {
-          if (this._psPendingResolve === wrappedResolve) {
-            this._psPendingResolve = null;
-            resolve();
-          }
-        }, 30000);
-
-        const wrappedResolve = () => {
+        const finish = () => {
           clearTimeout(safetyTimer);
+          if (this._playback && this._playback.id === id) this._playback = null;
           resolve();
         };
+        // ワーカーが応答しなくなった場合は作り直す
+        const safetyTimer = setTimeout(() => {
+          this.logger.warn('再生ワーカーが応答しないため再起動します。');
+          worker.kill();
+          finish();
+        }, prepared.durationMs + 15000);
 
-        this._psPendingResolve = wrappedResolve;
+        this._playback = { id, onStarted, finish };
         const ok = this._sendWorkerCommand({
           action: 'play',
+          id,
           path: tmpPath,
-          volume: Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.85)),
+          durationMs: prepared.durationMs + PLAYBACK_TAIL_MS,
         });
-        if (!ok) {
-          this._psPendingResolve = null;
-          wrappedResolve();
-        }
+        if (!ok) finish();
       });
     } finally {
       safeUnlink(tmpPath);
@@ -395,12 +456,8 @@ class AudioPlayer {
       }
       this._psWorker = null;
     }
-    if (this._psPendingResolve) {
-      const resolve = this._psPendingResolve;
-      this._psPendingResolve = null;
-      resolve();
-    }
+    if (this._playback) this._playback.finish();
   }
 }
 
-module.exports = { AudioPlayer };
+module.exports = { AudioPlayer, prepareWav };

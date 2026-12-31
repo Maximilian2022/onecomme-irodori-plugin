@@ -6,23 +6,17 @@ const { spawn, execFileSync } = require('child_process');
 const { EventEmitter } = require('events');
 const { ensureDir, safeUnlink } = require('./utils');
 const { selectVulkanDevice } = require('./hardware-detector');
-const { detectSacBlockError, resolveWslcPath } = require('./sac-detector');
+const { detectSacBlockError, detectSacExitCode, resolveWslcPath } = require('./sac-detector');
+const { isFixedStepModel } = require('./config');
+
+// ログが途絶えてから起動失敗とみなすまでの時間（モデル取得中は長めに待つ）
+const BOOT_IDLE_LIMIT_MS = 5 * 60 * 1000;
+const DOWNLOAD_IDLE_LIMIT_MS = 30 * 60 * 1000;
+
+const VOICE_AUDIO_EXTS = new Set(['.flac', '.mp3', '.m4a', '.ogg', '.opus', '.aac', '.webm']);
 
 /**
- * 簡易コマンド文字列を配列トークンへ分割する（引用符対応・シェル不要）
- */
-function splitCommandLine(cmdStr) {
-  const tokens = [];
-  const regex = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let match;
-  while ((match = regex.exec(String(cmdStr || ''))) !== null) {
-    tokens.push(match[1] ?? match[2] ?? match[3]);
-  }
-  return tokens;
-}
-
-/**
- * Irodori-TTS 推論バックエンド（WSL 3 / Irodori-TTS-Server / speech.cpp / カスタムNPU）の
+ * Irodori-TTS 推論バックエンド（WSL 3 / Irodori-TTS-Server / speech.cpp）の
  * ライフサイクル・自動起動・確実な自動停止・起動進捗・ウォームアップ・SAC検知を管理するクラス
  */
 class ServerManager extends EventEmitter {
@@ -57,16 +51,18 @@ class ServerManager extends EventEmitter {
     this.process = null;
     this.pid = null;
     this.startedAt = null;
-    this.activeBackend = 'irodori-server'; // 'wsl3' | 'irodori-server' | 'speech-cpp' | 'custom-npu'
+    this.activeBackend = 'irodori-server'; // 'wsl3' | 'irodori-server' | 'speech-cpp'
     this.activeContainerName = '';
     this.effectiveDevice = 'dgpu';
     this.deviceReason = '';
     this.fallbackUsed = false;
-    this.externalUrl = '';
     this.warmedUp = false;
     this.warmupMs = null;
 
     this._healthTimer = null;
+    this._startingPromise = null;
+    this._stopCount = 0; // 環境検出中に停止された起動処理を中止するための世代番号
+    this._lastActivityAt = 0;
     this._stoppingPromise = null;
     this._manualStop = false;
   }
@@ -146,8 +142,7 @@ class ServerManager extends EventEmitter {
       readyToLaunch: Boolean(
         wsl3ImageBuilt ||
         this.resolveIrodoriLaunch(cfg) ||
-        speechCppInstalled ||
-        (cfg.server && (cfg.server.npuExternalUrl || cfg.server.npuCommand))
+        speechCppInstalled
       ),
     };
   }
@@ -262,7 +257,12 @@ class ServerManager extends EventEmitter {
     for (const entry of files) {
       if (!entry.isFile()) continue;
       const ext = path.extname(entry.name).toLowerCase();
-      if (ext !== '.wav') continue;
+      if (ext !== '.wav') {
+        if (VOICE_AUDIO_EXTS.has(ext)) {
+          this.logger.warn(`speech.cpp は WAV の参照音声のみ対応のため「${entry.name}」は使えません。設定画面から登録し直すと WAV に変換されます。`);
+        }
+        continue;
+      }
       const id = path.basename(entry.name, ext);
       const wavPath = path.join(voicesDir, entry.name);
       let refPath = wavPath;
@@ -300,7 +300,7 @@ class ServerManager extends EventEmitter {
     const requestedBackend = s.backend || 'auto';
     const requestedDevice = s.computeDevice || 'auto';
     const install = installOverride || this.getInstallInfo(cfg);
-    const hardware = hw || { dgpus: [], igpus: [], npus: [], vulkanDevices: [] };
+    const hardware = hw || { dgpus: [], igpus: [], vulkanDevices: [] };
     const sacInfo = sacOverride || (this.sacDetector ? this.sacDetector.getCached() : null) || {
       sac: { state: 'unknown' },
       wsl3: { available: false, wslcPath: null, imageBuilt: false },
@@ -308,12 +308,10 @@ class ServerManager extends EventEmitter {
 
     const hasDgpu = Array.isArray(hardware.dgpus) && hardware.dgpus.length > 0;
     const hasIgpu = Array.isArray(hardware.igpus) && hardware.igpus.length > 0;
-    const hasNpu = Array.isArray(hardware.npus) && hardware.npus.length > 0;
 
     // WSL 3 コンテナモード判定（明示指定、または SAC ON + イメージ構築済みで自動優先）
     const autoPreferWsl3 =
       requestedBackend === 'auto' &&
-      requestedDevice !== 'npu' &&
       requestedDevice !== 'igpu' &&
       sacInfo.sac?.state === 'on' &&
       sacInfo.wsl3?.imageBuilt;
@@ -335,9 +333,8 @@ class ServerManager extends EventEmitter {
           fallbackUsed: false,
           containerName: s.wsl3ContainerName || 'onecom-irodori-tts',
           deviceReason: !wslcPath
-            ? 'WSL 3 (wslc.exe) が見つかりません。「省負荷・GPU / NPU」タブから WSL 3 へアップデートしてください。'
-            : 'WSL 3 コンテナイメージが未構築です。「省負荷・GPU / NPU」タブの「WSL 3 自動セットアップ」を実行してください。',
-          externalUrl: '',
+            ? 'WSL 3 (wslc.exe) が見つかりません。「省負荷・GPU」タブから WSL 3 へアップデートしてください。'
+            : 'WSL 3 コンテナイメージが未構築です。「省負荷・GPU」タブの「WSL 3 自動セットアップ」を実行してください。',
           command: null,
           args: [],
           cwd: this.pluginDir,
@@ -353,7 +350,6 @@ class ServerManager extends EventEmitter {
         deviceReason: autoPreferWsl3
           ? `Windows SAC が有効なため、WSL 3 コンテナ (${useGpu ? 'GPU' : 'CPU'}) を自動選択しました。`
           : `WSL 3 コンテナ (wslc.exe / ${useGpu ? 'NVIDIA GPUパススルー' : 'CPU'}・SAC完全対応) で起動します。`,
-        externalUrl: '',
         command: wslcPath,
         args: this.buildWsl3RunArgs(cfg, hardware, useGpu),
         cwd: this.pluginDir,
@@ -364,56 +360,6 @@ class ServerManager extends EventEmitter {
     let effectiveDevice = requestedDevice;
     let fallbackUsed = false;
     let deviceReason = '';
-
-    // NPU選択時
-    if (requestedDevice === 'npu') {
-      if (s.npuExternalUrl) {
-        return {
-          activeBackend: 'custom-npu',
-          effectiveDevice: 'npu',
-          fallbackUsed: false,
-          deviceReason: `外部 NPU 互換サーバー (${s.npuExternalUrl}) へ接続します。`,
-          externalUrl: s.npuExternalUrl.replace(/\/+$/, ''),
-          command: null,
-          args: [],
-          cwd: this.pluginDir,
-          env: process.env,
-        };
-      }
-      if (s.npuCommand) {
-        const tokens = splitCommandLine(s.npuCommand);
-        if (tokens.length > 0) {
-          return {
-            activeBackend: 'custom-npu',
-            effectiveDevice: 'npu',
-            fallbackUsed: false,
-            deviceReason: `カスタム NPU ランタイム (${tokens[0]}) を起動します。`,
-            externalUrl: '',
-            command: tokens[0],
-            args: tokens.slice(1),
-            cwd: this.pluginDir,
-            env: {
-              ...process.env,
-              IRODORI_HOST: cfg.ttsHost || '127.0.0.1',
-              IRODORI_PORT: String(cfg.ttsPort || 18088),
-              IRODORI_VOICES_DIR: this.voicesDir,
-            },
-          };
-        }
-      }
-
-      const fb = s.npuFallback || 'igpu';
-      fallbackUsed = true;
-      const npuLabel = hasNpu ? hardware.npus[0].name : 'NPU';
-      if (fb === 'igpu' && (hasIgpu || install.speechCppInstalled)) {
-        effectiveDevice = 'igpu';
-      } else if (fb === 'dgpu' && hasDgpu) {
-        effectiveDevice = 'dgpu';
-      } else {
-        effectiveDevice = 'cpu';
-      }
-      deviceReason = `${npuLabel} を${hasNpu ? '検出しましたが' : '確認しましたが'}、Irodori-TTS の NPU ネイティブ推論は専用 OpenVINO/ONNX ランタイム未設定のため、${effectiveDevice.toUpperCase()} にフォールバックします。`;
-    }
 
     if (effectiveDevice === 'auto') {
       if (requestedBackend === 'speech-cpp' && install.speechCppInstalled) {
@@ -487,7 +433,6 @@ class ServerManager extends EventEmitter {
           effectiveDevice,
           fallbackUsed,
           deviceReason,
-          externalUrl: '',
           command: null,
           args: [],
           cwd: path.dirname(exePath),
@@ -509,7 +454,7 @@ class ServerManager extends EventEmitter {
           args.push('--device', vkDev.id);
         }
       }
-      if (Number(cfg.numSteps) > 0) {
+      if (Number(cfg.numSteps) > 0 && !isFixedStepModel(model)) {
         args.push('--steps', String(Math.round(Number(cfg.numSteps))));
       }
       if (cfg.warmupOnStart === false) {
@@ -523,7 +468,6 @@ class ServerManager extends EventEmitter {
         effectiveDevice,
         fallbackUsed,
         deviceReason,
-        externalUrl: '',
         command: exePath,
         args,
         cwd: path.dirname(exePath),
@@ -542,7 +486,6 @@ class ServerManager extends EventEmitter {
       effectiveDevice,
       fallbackUsed,
       deviceReason,
-      externalUrl: '',
       command: launch ? launch.command : null,
       args: launch ? launch.args : [],
       cwd: launch ? launch.cwd : this.getServerDir(cfg),
@@ -551,7 +494,6 @@ class ServerManager extends EventEmitter {
   }
 
   getBaseUrl(cfg = this.configManager.get()) {
-    if (this.externalUrl) return this.externalUrl;
     return `http://${cfg.ttsHost || '127.0.0.1'}:${cfg.ttsPort || 18088}`;
   }
 
@@ -688,6 +630,7 @@ class ServerManager extends EventEmitter {
 
   _inspectLogLine(line) {
     this.lastLogLine = line;
+    this._lastActivityAt = Date.now();
     if (/download|fetching|downloading/i.test(line)) {
       this.bootPhase = 'downloading';
     } else if (/loading|loaded|preload|warming|compiling/i.test(line)) {
@@ -703,13 +646,34 @@ class ServerManager extends EventEmitter {
     }
   }
 
-  async start() {
+  /**
+   * 声の登録・切替直後に参照音声を変換させておく（稼働中のみ）
+   */
+  warmupVoice() {
+    if (this.state === 'ready') this.runWarmup().catch(() => {});
+  }
+
+  /**
+   * サーバーを起動する。環境検出中に重ねて呼ばれても二重起動しない
+   */
+  start() {
+    if (!this._startingPromise) {
+      const starting = this._start().finally(() => {
+        if (this._startingPromise === starting) this._startingPromise = null;
+      });
+      this._startingPromise = starting;
+    }
+    return this._startingPromise;
+  }
+
+  async _start() {
     if (this.state === 'starting' || this.state === 'ready') {
       return this.getStatus();
     }
     if (this._stoppingPromise) {
       await this._stoppingPromise;
     }
+    const stopCount = this._stopCount;
 
     const cfg = this.configManager.get();
     ensureDir(this.runtimeDir);
@@ -724,6 +688,8 @@ class ServerManager extends EventEmitter {
         : Promise.resolve(null),
     ]);
 
+    if (stopCount !== this._stopCount) return this.getStatus();
+
     const plan = this.resolveExecutionPlan(cfg, hw, null, sacInfo);
 
     this.activeBackend = plan.activeBackend;
@@ -731,7 +697,6 @@ class ServerManager extends EventEmitter {
     this.effectiveDevice = plan.effectiveDevice;
     this.deviceReason = plan.deviceReason;
     this.fallbackUsed = plan.fallbackUsed;
-    this.externalUrl = plan.externalUrl || '';
     this.sacBlocked = false;
     this.sacBlockDetail = null;
     this.warmedUp = false;
@@ -744,22 +709,9 @@ class ServerManager extends EventEmitter {
       this.logger.info(plan.deviceReason);
     }
 
-    if (plan.externalUrl) {
-      this._manualStop = false;
-      this.bootPhase = 'starting';
-      this._setState('starting');
-      const ok = await this.checkHealth(cfg, 2000, plan.externalUrl);
-      if (ok) {
-        this.startedAt = new Date().toISOString();
-        this._setState('ready');
-        this.runWarmup().catch(() => {});
-      } else {
-        this._setState('error', `外部 NPU 互換サーバー (${plan.externalUrl}) に接続できません。`);
-      }
-      return this.getStatus();
-    }
-
-    if (await this.checkHealth(cfg, 800)) {
+    const alreadyRunning = await this.checkHealth(cfg, 800);
+    if (stopCount !== this._stopCount) return this.getStatus();
+    if (alreadyRunning) {
       this.logger.info(`既存の TTS サーバー (${this.getBaseUrl(cfg)}) を検出しました。`);
       this.startedAt = new Date().toISOString();
       this._setState('ready');
@@ -827,6 +779,7 @@ class ServerManager extends EventEmitter {
       child.stderr.on('data', (chunk) => logOutput(chunk, 'error'));
 
       child.on('error', (err) => {
+        if (this.process !== child) return;
         const sacHit = detectSacBlockError(err.message);
         if (sacHit.blocked) {
           this.sacBlocked = true;
@@ -841,6 +794,13 @@ class ServerManager extends EventEmitter {
       });
 
       child.on('exit', (code, signal) => {
+        // 停止・再起動済みの古いプロセスの終了通知で、新しいプロセスの状態を壊さない
+        if (this.process !== child) return;
+        const sacHit = detectSacExitCode(code);
+        if (sacHit.blocked) {
+          this.sacBlocked = true;
+          this.sacBlockDetail = sacHit;
+        }
         this._clearHealthTimer();
         safeUnlink(this.pidFile);
         this.process = null;
@@ -857,7 +817,8 @@ class ServerManager extends EventEmitter {
         }
       });
 
-      this._pollHealth(cfg, Date.now());
+      this._lastActivityAt = Date.now();
+      this._pollHealth(cfg);
     } catch (err) {
       const sacHit = detectSacBlockError(err.message);
       if (sacHit.blocked) {
@@ -888,9 +849,8 @@ class ServerManager extends EventEmitter {
     }
   }
 
-  _pollHealth(cfg, startTimeMs) {
+  _pollHealth(cfg) {
     this._clearHealthTimer();
-    const maxWaitMs = 5 * 60 * 1000;
 
     const tick = async () => {
       if (this._manualStop || this.state !== 'starting') return;
@@ -902,8 +862,9 @@ class ServerManager extends EventEmitter {
         this.runWarmup().catch(() => {});
         return;
       }
-      if (Date.now() - startTimeMs > maxWaitMs) {
-        const msg = 'サーバー起動がタイムアウトしました（5分経過）。ログを確認してください。';
+      const limitMs = this.bootPhase === 'downloading' ? DOWNLOAD_IDLE_LIMIT_MS : BOOT_IDLE_LIMIT_MS;
+      if (Date.now() - this._lastActivityAt > limitMs) {
+        const msg = `サーバー起動がタイムアウトしました（${limitMs / 60000}分間応答なし）。ログを確認してください。`;
         this.logger.error(msg);
         this._setState('error', msg);
         return;
@@ -916,9 +877,10 @@ class ServerManager extends EventEmitter {
 
   async stop() {
     if (this._stoppingPromise) return this._stoppingPromise;
+    this._stopCount += 1;
+    this._startingPromise = null;
     this._manualStop = true;
     this._clearHealthTimer();
-    this.externalUrl = '';
 
     const containerName = this.activeBackend === 'wsl3' ? this.activeContainerName : '';
     if (!this.process && !this.pid && !containerName) {
@@ -953,9 +915,10 @@ class ServerManager extends EventEmitter {
   }
 
   stopSync() {
+    this._stopCount += 1;
+    this._startingPromise = null;
     this._manualStop = true;
     this._clearHealthTimer();
-    this.externalUrl = '';
     if (this.activeBackend === 'wsl3' && this.activeContainerName) {
       this.logger.info(`WSL 3 コンテナ (${this.activeContainerName}) を同期停止します。`);
       this._stopWsl3ContainerSync(this.activeContainerName);
@@ -981,4 +944,4 @@ class ServerManager extends EventEmitter {
   }
 }
 
-module.exports = { ServerManager, splitCommandLine };
+module.exports = { ServerManager };

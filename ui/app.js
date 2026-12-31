@@ -181,9 +181,9 @@ async function fetchStatus(populateForm = false) {
     const lat = data.latency || {};
     const latBadge = $('latency-badge');
     if (lat.last) {
-      const okMark = lat.last.withinTarget ? '✅' : '⚠';
-      latBadge.textContent = `応答: ${lat.last.totalMs}ms ${okMark}`;
-      latBadge.className = `badge ${lat.last.withinTarget ? 'badge-ready' : 'badge-starting'}`;
+      const ok = lat.last.queued || lat.last.withinTarget;
+      latBadge.textContent = `応答: ${lat.last.totalMs}ms ${lat.last.queued ? '（順番待ち）' : (ok ? '✅' : '⚠')}`;
+      latBadge.className = `badge ${ok ? 'badge-ready' : 'badge-starting'}`;
     } else {
       latBadge.textContent = `応答: -- ms (目標${lat.targetMs || 1000}ms以内)`;
       latBadge.className = 'badge badge-latency';
@@ -243,10 +243,10 @@ function renderLatencyTable(lat) {
     tbody.innerHTML = '<tr><td colspan="5" class="muted">データなし</td></tr>';
     return;
   }
-  summary.textContent = `平均: ${lat.avgTotalMs}ms (合成平均 ${lat.avgSynthMs}ms) / ${lat.targetMs}ms以内達成率: ${lat.withinTargetRate}%`;
+  summary.textContent = `平均: ${lat.avgTotalMs}ms (合成平均 ${lat.avgSynthMs}ms) / 初動の${lat.targetMs}ms以内達成率: ${lat.withinTargetRate ?? '--'}%`;
   const rows = [...(lat.recent || [])].reverse().map((r) => {
     const t = new Date(r.at).toLocaleTimeString('ja-JP');
-    const judge = r.withinTarget ? '✅ 1秒以内' : '⚠ 超過（軽量設定推奨）';
+    const judge = r.queued ? '順番待ち（対象外）' : r.withinTarget ? '✅ 1秒以内' : '⚠ 超過（軽量設定推奨）';
     return `<tr>
       <td class="mono">${t}</td>
       <td>${escapeHtml(r.text)}</td>
@@ -279,13 +279,6 @@ function renderHardware(hw) {
   } else {
     cards.push('<div class="hw-item"><strong>iGPU（内蔵GPU）</strong><span class="muted">未検出</span></div>');
   }
-  if (hw.npus && hw.npus.length > 0) {
-    for (const n of hw.npus) {
-      cards.push(`<div class="hw-item hw-warn"><strong>NPU（実験的）</strong>${escapeHtml(n.name)}<br><span class="muted">ネイティブ推論は専用ランタイム必要</span></div>`);
-    }
-  } else {
-    cards.push('<div class="hw-item"><strong>NPU</strong><span class="muted">未検出</span></div>');
-  }
   container.innerHTML = cards.join('');
 
   if (hw.dgpus && hw.dgpus[0]) {
@@ -293,9 +286,6 @@ function renderHardware(hw) {
   }
   if (hw.igpus && hw.igpus[0]) {
     $('desc-igpu').textContent = `検出: ${hw.igpus[0].name}（speech.cpp Vulkan でゲーム用dGPU負荷0%）`;
-  }
-  if (hw.npus && hw.npus[0]) {
-    $('desc-npu').textContent = `検出: ${hw.npus[0].name}（実験的：未対応時はフォールバック先で起動）`;
   }
   if (hw.recommended && hw.recommended.message) {
     $('hw-recommend').textContent = `💡 おすすめ: ${hw.recommended.message}`;
@@ -354,11 +344,6 @@ function updateModeVisibility() {
   $('mode-openai-box').classList.toggle('hidden', mode !== 'openai_tts');
 }
 
-function updateNpuVisibility() {
-  const dev = document.querySelector('input[name="computeDevice"]:checked')?.value || 'auto';
-  $('npu-options-box').classList.toggle('hidden', dev !== 'npu');
-}
-
 function applyConfigToForm(cfg) {
   if (!cfg) return;
   $('cfg-enabled').checked = Boolean(cfg.enabled);
@@ -392,13 +377,9 @@ function applyConfigToForm(cfg) {
   const s = cfg.server || {};
   const devEl = document.querySelector(`input[name="computeDevice"][value="${s.computeDevice || 'auto'}"]`);
   if (devEl) devEl.checked = true;
-  updateNpuVisibility();
 
   $('cfg-backend').value = s.backend || 'auto';
   $('cfg-preferred-device').value = s.preferredDeviceName || '';
-  $('cfg-npu-fallback').value = s.npuFallback || 'igpu';
-  $('cfg-npu-url').value = s.npuExternalUrl || '';
-  $('cfg-npu-command').value = s.npuCommand || '';
   $('cfg-hf-checkpoint').value = s.hfCheckpoint || 'Aratako/Irodori-TTS-v5-Small-MF';
   $('cfg-speech-model').value = s.speechModel || 'irodori-tts-v5-mf';
   $('cfg-codec-repo').value = s.codecRepo || 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder';
@@ -417,7 +398,6 @@ $('cfg-volume').addEventListener('input', (e) => {
   $('val-volume').textContent = `${Math.round(Number(e.target.value) * 100)}%`;
 });
 document.querySelectorAll('input[name="integrationMode"]').forEach((r) => r.addEventListener('change', updateModeVisibility));
-document.querySelectorAll('input[name="computeDevice"]').forEach((r) => r.addEventListener('change', updateNpuVisibility));
 
 // WSL 3 自動セットアップ & 進捗バー
 function attachWsl3Polling(job) {
@@ -567,6 +547,24 @@ async function fetchVoices() {
   });
 }
 
+// WAV 以外の音声は、どのバックエンドでも使えるよう 48kHz モノラル WAV に変換する
+async function toWavBytes(arrayBuffer, ext) {
+  if (ext === '.wav') return new Uint8Array(arrayBuffer);
+  let decoded;
+  try {
+    decoded = await new OfflineAudioContext(1, 1, 48000).decodeAudioData(arrayBuffer);
+  } catch {
+    throw new Error(`この音声ファイル（${ext}）を読み込めませんでした。WAV に変換してから登録してください。`);
+  }
+  const ctx = new OfflineAudioContext(1, decoded.length, 48000);
+  const source = ctx.createBufferSource();
+  source.buffer = decoded;
+  source.connect(ctx.destination);
+  source.start();
+  const mono = await ctx.startRendering();
+  return encodeWav([mono.getChannelData(0)], 48000);
+}
+
 // ファイルアップロード
 async function uploadAudioFile(file) {
   if (!file) return;
@@ -574,9 +572,9 @@ async function uploadAudioFile(file) {
   const extMatch = file.name.match(/(\.[a-z0-9]+)$/i);
   const ext = extMatch ? extMatch[1].toLowerCase() : '.wav';
   const baseName = customName || file.name.replace(/\.[^.]+$/, '');
-  const url = `/api/voices/upload?name=${encodeURIComponent(baseName)}&ext=${encodeURIComponent(ext)}&select=1`;
+  const url = `/api/voices/upload?name=${encodeURIComponent(baseName)}&ext=.wav&select=1`;
 
-  const buf = await file.arrayBuffer();
+  const buf = await toWavBytes(await file.arrayBuffer(), ext);
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/octet-stream' },
@@ -654,7 +652,7 @@ $('btn-rec-start').addEventListener('click', async () => {
     recStartMs = Date.now();
     $('btn-rec-start').disabled = true;
     $('btn-rec-stop').disabled = false;
-    $('rec-status').textContent = '録音中... 10〜20秒ほど話してください。';
+    $('rec-status').textContent = '録音中... 30秒ほど話してください。';
     recTimerId = setInterval(() => {
       $('rec-timer').textContent = formatElapsed(recStartMs);
     }, 250);
@@ -716,7 +714,7 @@ $('btn-yt-extract').addEventListener('click', async () => {
         voiceId: $('yt-voice-id').value.trim(),
         startTime: $('yt-start').value.trim(),
         durationSec: Number($('yt-duration').value) || 40,
-        maxClipSec: Number($('yt-max-clip').value) || 20,
+        maxClipSec: Number($('yt-max-clip').value) || 30,
         removeBgm: $('yt-remove-bgm').checked,
         autoSelect: true,
       }),
@@ -806,9 +804,6 @@ function collectPerfPayload() {
       backend: $('cfg-backend').value,
       computeDevice: document.querySelector('input[name="computeDevice"]:checked')?.value || 'auto',
       preferredDeviceName: $('cfg-preferred-device').value.trim(),
-      npuFallback: $('cfg-npu-fallback').value,
-      npuExternalUrl: $('cfg-npu-url').value.trim(),
-      npuCommand: $('cfg-npu-command').value.trim(),
       hfCheckpoint: $('cfg-hf-checkpoint').value,
       speechModel: $('cfg-speech-model').value,
       codecRepo: $('cfg-codec-repo').value.trim(),
@@ -844,7 +839,6 @@ $('preset-wsl3').addEventListener('click', () => {
   $('cfg-sdpa-cudnn-off').checked = true;
   $('cfg-preload').checked = true;
   $('cfg-num-steps').value = 0;
-  updateNpuVisibility();
   showToast('WSL 3 プリセットを適用しました（未構築なら上の「自動セットアップ」を押してください）');
 });
 $('preset-igpu').addEventListener('click', () => {
@@ -852,7 +846,6 @@ $('preset-igpu').addEventListener('click', () => {
   $('cfg-backend').value = 'speech-cpp';
   $('cfg-speech-model').value = 'irodori-tts-v5-mf';
   $('cfg-num-steps').value = 0;
-  updateNpuVisibility();
   showToast('iGPU Vulkan プリセットを適用しました（「保存してサーバー再起動」で反映）');
 });
 $('preset-dgpu').addEventListener('click', () => {
@@ -865,21 +858,13 @@ $('preset-dgpu').addEventListener('click', () => {
   $('cfg-sdpa-cudnn-off').checked = true;
   $('cfg-preload').checked = true;
   $('cfg-num-steps').value = 0;
-  updateNpuVisibility();
   showToast('dGPU 最速1秒以内プリセットを適用しました（「保存してサーバー再起動」で反映）');
-});
-$('preset-npu').addEventListener('click', () => {
-  document.querySelector('input[name="computeDevice"][value="npu"]').checked = true;
-  $('cfg-npu-fallback').value = 'igpu';
-  updateNpuVisibility();
-  showToast('NPU（実験的・iGPU自動フォールバック）を適用しました');
 });
 $('preset-cpu').addEventListener('click', () => {
   document.querySelector('input[name="computeDevice"][value="cpu"]').checked = true;
   $('cfg-backend').value = 'auto';
   $('cfg-speech-model').value = 'irodori-tts-v5-pdd2';
   $('cfg-num-steps').value = 0;
-  updateNpuVisibility();
   showToast('CPU軽量プリセットを適用しました');
 });
 

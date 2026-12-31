@@ -90,6 +90,13 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "uv sync に失敗しました。"
     }
+    # uv.lock が固定する irodori-tts は既定の Fast Decoder 形式を読み込めない (KeyError: 'metadata') ため、
+    # 動作確認済みのコミットで上書きする（docker/Dockerfile.wsl3 の IRODORI_TTS_COMMIT と揃えること）
+    $irodoriTtsCommit = '9e0141e005de46ca8142876872a5cf7fa39fab81'
+    & uv pip install --python (Join-Path $ServerDir '.venv\Scripts\python.exe') --no-deps --reinstall-package irodori-tts "irodori-tts @ https://github.com/Aratako/Irodori-TTS/archive/$irodoriTtsCommit.zip"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Fast Decoder 対応版 irodori-tts の導入に失敗しました。"
+    }
     Write-Host "  OK: Irodori-TTS-Server セットアップ完了" -ForegroundColor Green
 } finally {
     Pop-Location
