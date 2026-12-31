@@ -73,6 +73,26 @@ class WebServer {
     }
   }
 
+  /**
+   * セットアップの最後にモデルを準備し、終わったらサーバーを起動するための処理
+   */
+  _modelPrepareHooks() {
+    const sm = this.serverManager;
+    let wasRunning = false;
+    return {
+      buildPrepareArgs: (cfg, useGpu) => sm.buildWsl3RunArgs(cfg, null, useGpu, true),
+      beforePrepare: async () => {
+        wasRunning = ['ready', 'starting'].includes(sm.state);
+        if (wasRunning) await sm.stop();
+      },
+      afterFinish: () => {
+        if (wasRunning || this.configManager.get().autoStartServer) {
+          sm.start().catch((err) => this.logger.error(`サーバー起動エラー: ${err.message}`));
+        }
+      },
+    };
+  }
+
   async start() {
     if (this.server) return this.getBaseUrl();
     const port = Number(this.configManager.get().webPort) || 18765;
@@ -272,6 +292,7 @@ class WebServer {
         const job = await this.wsl3SetupManager.startSetup({
           backendExtra: body.backendExtra || 'auto',
           autoSwitch: body.autoSwitch !== false,
+          ...this._modelPrepareHooks(),
         });
         return this._sendJson(res, 202, { job });
       } catch (err) {
@@ -318,7 +339,7 @@ class WebServer {
         const sm = this.serverManager;
         let wasRunning = false;
         const job = rebuildTarget === 'container'
-          ? await this.wsl3SetupManager.startSetup({ noCache: true })
+          ? await this.wsl3SetupManager.startSetup({ noCache: true, ...this._modelPrepareHooks() })
           : await this.wsl3SetupManager.startVenvRebuild({
             beforeStart: async () => {
               wasRunning = sm.activeBackend === 'irodori-server' && ['ready', 'starting'].includes(sm.state);
@@ -430,6 +451,25 @@ class WebServer {
       if (buffer.length === 0) {
         return this._sendJson(res, 400, { error: '音声データが空です。' });
       }
+      // BGM・雑音を除去してから登録する（進捗は /api/voices/youtube/:id で取得する）
+      let warning = '';
+      if (parsed.searchParams.get('clean') === '1') {
+        if (this.youtubeExtractor.canExtract()) {
+          try {
+            const job = this.youtubeExtractor.startJob({
+              inputBuffer: buffer,
+              durationSec: 120,
+              voiceId: voiceName,
+              autoSelect: parsed.searchParams.get('select') === '1' || !this.configManager.get().voice,
+              onComplete: () => this._onVoicesChanged(),
+            });
+            return this._sendJson(res, 202, { job });
+          } catch (err) {
+            return this._sendJson(res, 400, { error: err.message });
+          }
+        }
+        warning = '雑音除去の環境が未セットアップのため、元の音声のまま登録しました。';
+      }
       const saved = this.ttsClient.saveVoiceFile(voiceName, buffer, ext);
       if (parsed.searchParams.get('select') === '1' || !this.configManager.get().voice) {
         this.configManager.update({ voice: saved.id });
@@ -438,6 +478,7 @@ class WebServer {
       this._onVoicesChanged();
       return this._sendJson(res, 200, {
         voice: saved,
+        warning,
         voices: this.ttsClient.listVoices(),
         selected: this.configManager.get().voice,
       });
@@ -518,6 +559,17 @@ class WebServer {
         seedEnabled: body.seedEnabled !== undefined ? body.seedEnabled : cfg.seedEnabled,
         seed: body.seed !== undefined ? body.seed : cfg.seed,
       };
+
+      const server = this.serverManager ? this.serverManager.getStatus() : null;
+      if (server && server.state !== 'ready' && !(await this.serverManager.checkHealth(cfg, 800))) {
+        const starting = server.state === 'starting';
+        const reason = server.lastError ? `（${server.lastError}）` : '';
+        return this._sendJson(res, 503, {
+          error: starting
+            ? 'TTSサーバーを起動中です。準備が終わってからもう一度お試しください。'
+            : `TTSサーバーが動いていません${reason}。画面上部の「起動」を押してください。`,
+        });
+      }
 
       if (body.playOnServer) {
         this.audioPlayer.enqueue(text, { ...overrides, playbackTarget: body.playbackTarget || cfg.playbackTarget });

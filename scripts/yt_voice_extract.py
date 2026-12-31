@@ -104,12 +104,27 @@ def download_section(url: str, start_sec: float, duration_sec: float, out_dir: P
     return normalized
 
 
+def load_input(source: Path, duration_sec: float, out_dir: Path, ffmpeg_bin: str) -> Path:
+    emit_progress("load", 15, "音声を読み込んでいます...")
+    normalized = out_dir / "raw_48k.wav"
+    res = subprocess.run(
+        [ffmpeg_bin, "-y", "-i", str(source), "-t", str(duration_sec), "-vn", "-ac", "1", "-ar", "48000", str(normalized)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"音声ファイルを読み込めませんでした: {(res.stderr or '').strip()[-300:]}")
+    return normalized
+
+
 def separate_vocals(input_wav: Path, out_dir: Path, ffmpeg_bin: str) -> tuple[Path, str]:
     emit_progress("separate", 50, "AIモデルでBGM・ゲーム音・雑音を除去しています（CPU処理のためGPU負荷ゼロ）...")
     warning = ""
     try:
         from audio_separator.separator import Separator
 
+        # 保存先が指定されているのにフォルダが無いと audio-separator が失敗するため、先に作る
+        if os.environ.get("AUDIO_SEPARATOR_MODEL_DIR"):
+            os.makedirs(os.environ["AUDIO_SEPARATOR_MODEL_DIR"], exist_ok=True)
         sep_dir = out_dir / "sep"
         sep_dir.mkdir(parents=True, exist_ok=True)
         separator = Separator(
@@ -180,7 +195,9 @@ def finalize_reference_wav(input_wav: Path, output_path: Path, max_clip_sec: int
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="YouTube URL から Irodori-TTS 参照音声を抽出・最適化する")
-    parser.add_argument("--url", required=True, help="YouTube URL")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--url", help="YouTube URL")
+    source.add_argument("--input", help="録音・音声ファイルのパス")
     parser.add_argument("--output", required=True, help="出力WAVファイルパス")
     parser.add_argument("--start", type=float, default=0.0, help="開始秒")
     parser.add_argument("--duration", type=float, default=45.0, help="取得する長さ（秒）")
@@ -201,7 +218,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="onecom_irodori_yt_") as tmp_str:
         tmp_dir = Path(tmp_str)
         try:
-            raw_wav = download_section(args.url, args.start, args.duration, tmp_dir, ffmpeg_bin)
+            if args.input:
+                raw_wav = load_input(Path(args.input), args.duration, tmp_dir, ffmpeg_bin)
+            else:
+                raw_wav = download_section(args.url, args.start, args.duration, tmp_dir, ffmpeg_bin)
             source_for_final = raw_wav
             if args.remove_bgm:
                 source_for_final, warning = separate_vocals(raw_wav, tmp_dir, ffmpeg_bin)

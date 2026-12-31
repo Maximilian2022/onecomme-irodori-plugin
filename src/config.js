@@ -275,6 +275,9 @@ function resolveWsl3Image(server = {}) {
   return `${image.replace(/:[^:/]*$/, '')}:igpu`;
 }
 
+/** コンテナ内での BGM 除去モデルの保存先（読み上げモデルと同じボリューム） */
+const WSL3_BGM_MODEL_DIR = '/root/.cache/huggingface/audio-separator-models';
+
 class ConfigManager {
   constructor({ pluginDir, store = null, initialData = null }) {
     this.pluginDir = pluginDir;
@@ -354,5 +357,6 @@ module.exports = {
   requiresServerRestart,
   isFixedStepModel,
   resolveWsl3Image,
+  WSL3_BGM_MODEL_DIR,
   ConfigManager,
 };

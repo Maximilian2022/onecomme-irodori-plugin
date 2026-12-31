@@ -78,15 +78,24 @@
                 <span>登録名（省略時はファイル名）</span>
                 <input type="text" id="upload-voice-name" placeholder="例: my_voice" />
               </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="upload-clean" checked />
+                <span>BGM・雑音を除去する（最大30秒に整えます。1分ほどかかります）</span>
+              </label>
+              <div id="upload-status" class="muted small"></div>
             </div>
 
             <!-- 方法B：マイク録音 -->
             <div class="subcard">
               <h3>🎤 その場でマイク録音</h3>
-              <p class="muted small">BGMを止めて、静かな場所で30秒ほど自然に話してください（短いと声の似かたが落ちます）。</p>
+              <p class="muted small">できるだけ静かな場所で30秒ほど自然に話してください（短いと声の似かたが落ちます）。</p>
               <label class="field">
                 <span>登録名</span>
                 <input type="text" id="rec-voice-name" value="my_voice" />
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="rec-clean" checked />
+                <span>BGM・雑音を除去する（最大30秒に整えます。1分ほどかかります）</span>
               </label>
               <div class="rec-controls">
                 <button class="btn btn-primary" id="btn-rec-start">● 録音開始</button>

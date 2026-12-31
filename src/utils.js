@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const { execFile } = require('child_process');
 const path = require('path');
 
 // Windowsで使用できない予約デバイス名
@@ -213,7 +214,19 @@ function resolvePowerShellExe() {
   return fs.existsSync(ps5) ? ps5 : 'powershell.exe';
 }
 
+/**
+ * execFile と同じ。ただし起動そのものを拒否されたとき（SAC では spawn UNKNOWN）も、例外ではなく callback で返す
+ */
+function safeExecFile(file, args, options, callback) {
+  try {
+    execFile(file, args, options, callback);
+  } catch (err) {
+    callback(err, '', '');
+  }
+}
+
 module.exports = {
+  safeExecFile,
   sanitizeVoiceId,
   parseTimeToSeconds,
   ensureDir,

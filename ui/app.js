@@ -290,7 +290,9 @@ function renderHardware(hw) {
   container.innerHTML = cards.join('');
 
   if (hw.dgpus && hw.dgpus[0]) {
-    $('desc-dgpu').textContent = `検出: ${hw.dgpus[0].name}（最速・Fast-DecoderはCPUで省VRAM運用）`;
+    $('desc-dgpu').textContent = hw.cudaSupported === false
+      ? `検出: ${hw.dgpus[0].name}（CUDA版は非対応。SAC OFF なら speech.cpp (Vulkan)、ON なら CPU で動作）`
+      : `検出: ${hw.dgpus[0].name}（最速・Fast-DecoderはCPUで省VRAM運用）`;
   }
   if (hw.igpus && hw.igpus[0]) {
     $('desc-igpu').textContent = `検出: ${hw.igpus[0].name}（ゲーム用dGPUを使いません。SAC有効時は WSL 3 の Intel iGPU 版で動作）`;
@@ -517,7 +519,7 @@ $('cfg-check-updates').addEventListener('change', async (e) => {
   await apiJson('/api/config', { method: 'POST', body: JSON.stringify({ checkUpdates: e.target.checked }) });
   showToast('設定を保存しました');
 });
-$('btn-rebuild-container').addEventListener('click', () => runRebuild('container', 'コンテナを最初から作り直しますか？\n数GBのダウンロードがあり、10分以上かかることがあります。完了後に「再起動」を押すと反映されます。'));
+$('btn-rebuild-container').addEventListener('click', () => runRebuild('container', 'コンテナを最初から作り直しますか？\n数GBのダウンロードがあり、10分以上かかることがあります。最後のモデル準備の間だけ読み上げが止まり、終わると自動で再開します。'));
 $('btn-rebuild-venv').addEventListener('click', () => runRebuild('venv', 'Python 環境を作り直しますか？\n数GBのダウンロードがあり、その間は読み上げが止まります。失敗したときは元の環境に戻します。'));
 
 $('btn-refresh-sac').addEventListener('click', async () => {
@@ -630,6 +632,26 @@ async function toWavBytes(arrayBuffer, ext) {
   return encodeWav([mono.getChannelData(0)], 48000);
 }
 
+// 録音・音声ファイルを登録する。雑音除去を使うときは、終わるまで進み具合を onProgress へ渡す
+async function registerVoice(name, wavBytes, clean, onProgress) {
+  const res = await fetch(`/api/voices/upload?name=${encodeURIComponent(name)}&ext=.wav&select=1${clean ? '&clean=1' : ''}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: wavBytes,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || '登録失敗');
+  if (!data.job) return { id: data.voice.id, warning: data.warning || '' };
+  let job = data.job;
+  while (job.status === 'running') {
+    onProgress(`${job.message} (${job.percent}%)`);
+    await new Promise((r) => setTimeout(r, 1000));
+    job = (await apiJson(`/api/voices/youtube/${encodeURIComponent(job.id)}`)).job;
+  }
+  if (job.status !== 'completed') throw new Error(job.error || '登録失敗');
+  return { id: job.voiceId, warning: job.warning || '' };
+}
+
 // ファイルアップロード
 async function uploadAudioFile(file) {
   if (!file) return;
@@ -637,17 +659,19 @@ async function uploadAudioFile(file) {
   const extMatch = file.name.match(/(\.[a-z0-9]+)$/i);
   const ext = extMatch ? extMatch[1].toLowerCase() : '.wav';
   const baseName = customName || file.name.replace(/\.[^.]+$/, '');
-  const url = `/api/voices/upload?name=${encodeURIComponent(baseName)}&ext=.wav&select=1`;
-
-  const buf = await toWavBytes(await file.arrayBuffer(), ext);
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/octet-stream' },
-    body: buf,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || 'アップロード失敗');
-  showToast(`ボイス「${data.voice.id}」を登録しました！`);
+  const status = $('upload-status');
+  status.textContent = '読み込み中...';
+  try {
+    const buf = await toWavBytes(await file.arrayBuffer(), ext);
+    const voice = await registerVoice(baseName, buf, $('upload-clean').checked, (text) => { status.textContent = text; });
+    status.textContent = `登録完了: ${voice.id}${voice.warning ? `（${voice.warning}）` : ''}`;
+    showToast(`ボイス「${voice.id}」を登録しました！`);
+  } catch (err) {
+    status.textContent = `エラー: ${err.message}`;
+    throw err;
+  } finally {
+    fileInput.value = ''; // 同じファイルをもう一度選べるようにする
+  }
   $('upload-voice-name').value = '';
   await fetchVoices();
 }
@@ -739,15 +763,9 @@ $('btn-rec-stop').addEventListener('click', async () => {
     const wavBytes = encodeWav(recChunks, recSampleRate);
     const name = $('rec-voice-name').value.trim() || `mic_${Date.now()}`;
     $('rec-status').textContent = '保存中...';
-    const res = await fetch(`/api/voices/upload?name=${encodeURIComponent(name)}&ext=.wav&select=1`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: wavBytes,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || '登録失敗');
-    $('rec-status').textContent = `登録完了: ${data.voice.id}`;
-    showToast(`録音ボイス「${data.voice.id}」を登録しました！`);
+    const voice = await registerVoice(name, wavBytes, $('rec-clean').checked, (text) => { $('rec-status').textContent = text; });
+    $('rec-status').textContent = `登録完了: ${voice.id}${voice.warning ? `（${voice.warning}）` : ''}`;
+    showToast(`録音ボイス「${voice.id}」を登録しました！`);
     await fetchVoices();
   } catch (err) {
     $('rec-status').textContent = `エラー: ${err.message}`;

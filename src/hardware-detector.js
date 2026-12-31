@@ -1,8 +1,7 @@
 'use strict';
 
 const fs = require('fs');
-const { execFile } = require('child_process');
-const { resolvePowerShellExe } = require('./utils');
+const { resolvePowerShellExe, safeExecFile } = require('./utils');
 
 /**
  * GPU名とベンダー名から dGPU / iGPU を分類する純粋関数
@@ -44,6 +43,51 @@ function classifyGpu(name, vendor = '') {
     return 'igpu';
   }
   return 'dgpu';
+}
+
+// 同梱する PyTorch (CUDA 12.8) が対応する最小の Compute Capability（GTX 10 シリーズ以前は 6.x 以下）
+const MIN_CUDA_CAPABILITY = 7;
+const OLD_NVIDIA_NAME = /\bgt\s*\d|\bgtx\s*(titan|[4-9]\d{2}\b|10\d{2})|\bmx[123]\d0\b|titan x|quadro\s+[kmp]\d|tesla\s+[kmp]\d/i;
+
+/**
+ * Irodori-TTS-Server (CUDA) を動かせる GPU か。AMD と古い NVIDIA は false
+ * @param {{ name?: string, vendor?: string, computeCap?: number }} gpu
+ */
+function isCudaGpu(gpu) {
+  if (Number.isFinite(gpu.computeCap)) return gpu.computeCap >= MIN_CUDA_CAPABILITY;
+  const label = `${gpu.name || ''} ${gpu.vendor || ''}`;
+  return /nvidia|geforce|quadro|rtx|gtx/i.test(label) && !OLD_NVIDIA_NAME.test(label);
+}
+
+/**
+ * iGPU 版 (PyTorch XPU) を自動で選んでよい、新しい Intel 内蔵 GPU（Core Ultra 世代）か
+ */
+function isModernIntelIgpu(gpu) {
+  return /^Intel\(R\) (Arc\(TM\) )?(Graphics|Pro Graphics|1[34]\dV)/i.test(gpu.name || '');
+}
+
+/**
+ * `nvidia-smi` の "名前, Compute Capability" 出力を読む純粋関数
+ * @returns {Map<string, number>}
+ */
+function parseComputeCaps(stdout) {
+  const caps = new Map();
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const m = line.match(/^(.+),\s*(\d+\.\d+)\s*$/);
+    if (m) caps.set(m[1].trim(), Number(m[2]));
+  }
+  return caps;
+}
+
+function queryComputeCaps() {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') {
+      resolve(new Map());
+      return;
+    }
+    safeExecFile('nvidia-smi', ['--query-gpu=name,compute_cap', '--format=csv,noheader'],
+      { timeout: 5000, windowsHide: true }, (err, stdout) => resolve(parseComputeCaps(err ? '' : stdout)));
+  });
 }
 
 /**
@@ -135,6 +179,12 @@ function buildRecommendation(hw) {
   const hasDgpu = hw.dgpus.length > 0;
   const hasIgpu = hw.igpus.length > 0;
 
+  if (hasDgpu && !hw.dgpus.some(isCudaGpu)) {
+    return {
+      device: hasIgpu ? 'igpu' : 'auto',
+      message: `${hw.dgpus[0].name} は、高速な CUDA 版（NVIDIA RTX / GTX 16 シリーズ以降）に対応していません。SAC が OFF なら speech.cpp (Vulkan)、ON なら Intel iGPU または CPU で動作します。`,
+    };
+  }
   if (hasDgpu && hasIgpu) {
     return {
       device: 'dgpu',
@@ -175,7 +225,7 @@ function queryWindowsHardware() {
       '@{ gpus = $gpus } | ConvertTo-Json -Depth 4 -Compress',
     ].join('; ');
 
-    execFile(
+    safeExecFile(
       resolvePowerShellExe(),
       ['-NoProfile', '-NonInteractive', '-Command', psScript],
       { timeout: 8000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
@@ -224,7 +274,7 @@ function querySpeechDevices(speechExePath) {
       resolve([]);
       return;
     }
-    execFile(
+    safeExecFile(
       speechExePath,
       ['devices'],
       { timeout: 6000, windowsHide: true, maxBuffer: 1024 * 1024 },
@@ -259,15 +309,21 @@ class HardwareDetector {
       return this._cache;
     }
 
-    const [winHw, vulkanDevices] = await Promise.all([
+    const [winHw, computeCaps, vulkanDevices] = await Promise.all([
       queryWindowsHardware(),
+      queryComputeCaps(),
       querySpeechDevices(speechExePath),
     ]);
+
+    for (const gpu of winHw.dgpus) {
+      if (computeCaps.has(gpu.name)) gpu.computeCap = computeCaps.get(gpu.name);
+    }
 
     const result = {
       platform: process.platform,
       dgpus: winHw.dgpus,
       igpus: winHw.igpus,
+      cudaSupported: winHw.dgpus.length === 0 ? null : winHw.dgpus.some(isCudaGpu),
       vulkanDevices,
       detectedAt: new Date().toISOString(),
     };
@@ -282,6 +338,9 @@ class HardwareDetector {
 module.exports = {
   HardwareDetector,
   classifyGpu,
+  isCudaGpu,
+  isModernIntelIgpu,
+  parseComputeCaps,
   parseSpeechDevicesOutput,
   selectVulkanDevice,
   buildRecommendation,

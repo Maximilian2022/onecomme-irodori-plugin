@@ -7,7 +7,8 @@ const { EventEmitter } = require('events');
 const { ensureDir, safeUnlink } = require('./utils');
 const { selectVulkanDevice } = require('./hardware-detector');
 const { detectSacBlockError, detectSacExitCode, resolveWslcPath } = require('./sac-detector');
-const { isFixedStepModel, resolveWsl3Image } = require('./config');
+const { isFixedStepModel, resolveWsl3Image, WSL3_BGM_MODEL_DIR } = require('./config');
+const { isCudaGpu } = require('./hardware-detector');
 
 // ログが途絶えてから起動失敗とみなすまでの時間（モデル取得中は長めに待つ）
 const BOOT_IDLE_LIMIT_MS = 5 * 60 * 1000;
@@ -215,8 +216,9 @@ class ServerManager extends EventEmitter {
 
   /**
    * WSL 3 (`wslc.exe`) 用の `run` 引数配列を構築する
+   * @param {boolean} [prepare] true なら、本番と同じ設定でモデルの事前準備だけを行う引数にする
    */
-  buildWsl3RunArgs(cfg = this.configManager.get(), hw = null, useGpu = true) {
+  buildWsl3RunArgs(cfg = this.configManager.get(), hw = null, useGpu = true, prepare = false) {
     const s = cfg.server || {};
     const containerName = s.wsl3ContainerName || 'onecom-irodori-tts';
     const imageName = resolveWsl3Image(s);
@@ -233,12 +235,17 @@ class ServerManager extends EventEmitter {
     const codecPrecision = codecDevice === 'cpu' ? 'fp32' : (s.codecPrecision || 'fp32');
     const modelPrecision = modelDevice === 'cpu' ? 'fp32' : (s.modelPrecision || 'bf16');
 
-    const args = ['run', '--rm', '--name', containerName];
+    const args = ['run', '--rm', '--name', prepare ? `${containerName}-setup` : containerName];
     if (useGpu) {
       args.push('--gpus', 'all');
     }
-    args.push('-p', `${host}:${port}:8088`);
-    args.push('-v', `${this.voicesDir}:/app/voices`);
+    if (prepare) {
+      args.push('-v', `${path.join(this.pluginDir, 'scripts')}:/app/plugin-scripts`);
+      args.push('-e', `AUDIO_SEPARATOR_MODEL_DIR=${WSL3_BGM_MODEL_DIR}`);
+    } else {
+      args.push('-p', `${host}:${port}:8088`);
+      args.push('-v', `${this.voicesDir}:/app/voices`);
+    }
     args.push('-v', `${hfVolume}:/root/.cache/huggingface`);
 
     const envPairs = {
@@ -270,7 +277,9 @@ class ServerManager extends EventEmitter {
     for (const [k, v] of Object.entries(envPairs)) {
       args.push('-e', `${k}=${v}`);
     }
+    if (prepare) args.push('--entrypoint', 'python3');
     args.push(imageName);
+    if (prepare) args.push('/app/plugin-scripts/prepare_models.py');
     return args;
   }
 
@@ -338,6 +347,9 @@ class ServerManager extends EventEmitter {
     };
 
     const hasDgpu = Array.isArray(hardware.dgpus) && hardware.dgpus.length > 0;
+    const hasCuda = hasDgpu && hardware.dgpus.some(isCudaGpu);
+    // AMD や GTX 10 シリーズ以前。CUDA 版は動かないため、speech.cpp (Vulkan) か CPU を使う
+    const unsupportedDgpu = hasDgpu && !hasCuda ? hardware.dgpus[0].name : '';
     const hasIgpu = Array.isArray(hardware.igpus) && hardware.igpus.length > 0;
 
     // WSL 3 コンテナモード判定（明示指定、または SAC ON + イメージ構築済みで自動優先）
@@ -345,7 +357,7 @@ class ServerManager extends EventEmitter {
       requestedBackend === 'auto' &&
       sacInfo.sac?.state === 'on' &&
       // SAC 有効時は未署名の speech.exe が必ず止められるため、iGPU は未構築でも WSL 3 へ案内する
-      (sacInfo.wsl3?.imageBuilt || requestedDevice === 'igpu');
+      (sacInfo.wsl3?.imageBuilt || requestedDevice === 'igpu' || unsupportedDgpu);
 
     if (requestedBackend === 'wsl3' || autoPreferWsl3) {
       const wslcPath = sacInfo.wsl3?.wslcPath || resolveWslcPath();
@@ -354,7 +366,7 @@ class ServerManager extends EventEmitter {
           ? true
           : s.wsl3UseGpu === 'never' || requestedDevice === 'cpu'
             ? false
-            : (requestedDevice === 'igpu' ? hasIgpu : hasDgpu);
+            : (requestedDevice === 'igpu' ? hasIgpu : hasCuda);
       const effectiveDevice = useGpu ? (requestedDevice === 'igpu' ? 'igpu' : 'dgpu') : 'cpu';
       const gpuLabel = effectiveDevice === 'igpu' ? 'Intel iGPU' : 'NVIDIA GPU';
 
@@ -379,7 +391,9 @@ class ServerManager extends EventEmitter {
         effectiveDevice,
         fallbackUsed: false,
         containerName: s.wsl3ContainerName || 'onecom-irodori-tts',
-        deviceReason: autoPreferWsl3
+        deviceReason: !useGpu && unsupportedDgpu && requestedDevice !== 'cpu'
+          ? `${unsupportedDgpu} は CUDA 版に対応していないため、WSL 3 コンテナを CPU で起動します。`
+          : autoPreferWsl3
           ? `Windows SAC が有効なため、WSL 3 コンテナ (${useGpu ? gpuLabel : 'CPU'}) を自動選択しました。`
           : `WSL 3 コンテナ (wslc.exe / ${useGpu ? gpuLabel : 'CPU'}・SAC完全対応) で起動します。`,
         command: wslcPath,
@@ -397,14 +411,17 @@ class ServerManager extends EventEmitter {
       if (requestedBackend === 'speech-cpp' && install.speechCppInstalled) {
         effectiveDevice = hasIgpu ? 'igpu' : (hasDgpu ? 'dgpu' : 'cpu');
         deviceReason = `speech.cpp 指定のため ${effectiveDevice.toUpperCase()} を自動選択しました。`;
-      } else if (hasDgpu && install.installed) {
+      } else if (unsupportedDgpu && install.speechCppInstalled && requestedBackend !== 'irodori-server') {
+        effectiveDevice = 'dgpu';
+        deviceReason = `${unsupportedDgpu} は CUDA 版に対応していないため、speech.cpp (Vulkan) を自動選択しました。`;
+      } else if (hasCuda && install.installed) {
         effectiveDevice = 'dgpu';
         deviceReason = `dGPU (${hardware.dgpus[0].name}) と Irodori-TTS-Server を自動選択しました（Fast-Decoder CPU併用）。`;
       } else if (install.speechCppInstalled && hasIgpu) {
         effectiveDevice = 'igpu';
         deviceReason = `iGPU (${hardware.igpus[0].name}) と speech.cpp (Vulkan) を自動選択しました。`;
       } else if (install.installed) {
-        effectiveDevice = hasDgpu ? 'dgpu' : 'cpu';
+        effectiveDevice = hasCuda ? 'dgpu' : 'cpu';
         deviceReason = `Irodori-TTS-Server (${effectiveDevice.toUpperCase()}) を自動選択しました。`;
       } else if (install.speechCppInstalled) {
         effectiveDevice = hasDgpu ? 'dgpu' : 'cpu';
@@ -419,6 +436,7 @@ class ServerManager extends EventEmitter {
     if (effectiveDevice === 'igpu') {
       if (requestedBackend === 'irodori-server') {
         activeBackend = 'irodori-server';
+        effectiveDevice = 'cpu';
         fallbackUsed = true;
         deviceReason = deviceReason || 'Irodori-TTS-Server（PyTorch）は Windows iGPU 非対応のため CPU で動作させます。iGPU 利用時は speech.cpp を選択してください。';
       } else if (install.speechCppInstalled) {
@@ -434,9 +452,15 @@ class ServerManager extends EventEmitter {
         deviceReason = 'speech.cpp が未セットアップです。setup.bat を実行してください。';
       }
     } else if (effectiveDevice === 'dgpu') {
-      if (requestedBackend === 'speech-cpp' && install.speechCppInstalled) {
+      const wantsServer = requestedBackend === 'irodori-server';
+      if (install.speechCppInstalled && (requestedBackend === 'speech-cpp' || (unsupportedDgpu && !wantsServer))) {
         activeBackend = 'speech-cpp';
         deviceReason = deviceReason || `dGPU (${hasDgpu ? hardware.dgpus[0].name : 'Vulkan'}) を speech.cpp で使用します。`;
+      } else if (install.installed && unsupportedDgpu) {
+        activeBackend = 'irodori-server';
+        effectiveDevice = 'cpu';
+        fallbackUsed = true;
+        deviceReason = `${unsupportedDgpu} は CUDA 版に対応していないため、CPU で動作させます。speech.cpp (Vulkan) なら GPU を使えます。`;
       } else if (install.installed) {
         activeBackend = 'irodori-server';
         deviceReason = deviceReason || `dGPU (${hasDgpu ? hardware.dgpus[0].name : 'CUDA'}) を Irodori-TTS-Server で使用します（Fast-Decoder は CPU 実行で省VRAM）。`;
@@ -692,7 +716,12 @@ class ServerManager extends EventEmitter {
    */
   start() {
     if (!this._startingPromise) {
-      const starting = this._start().finally(() => {
+      const starting = this._start().catch((err) => {
+        // 起動前の準備で失敗しても「停止中」のまま黙らず、理由を画面に出す
+        this.logger.error(`TTSサーバー起動エラー: ${err.message}`);
+        this._setState('error', `起動失敗: ${err.message}`);
+        return this.getStatus();
+      }).finally(() => {
         if (this._startingPromise === starting) this._startingPromise = null;
       });
       this._startingPromise = starting;
@@ -715,7 +744,10 @@ class ServerManager extends EventEmitter {
 
     const [hw, sacInfo] = await Promise.all([
       this.hardwareDetector
-        ? this.hardwareDetector.detectHardware({ speechExePath: this.getSpeechExePath(cfg) })
+        // WSL 3 では speech.exe を使わないため、SAC に止められるだけの確認をしない
+        ? this.hardwareDetector.detectHardware({
+          speechExePath: cfg.server?.backend === 'wsl3' ? '' : this.getSpeechExePath(cfg),
+        })
         : Promise.resolve(null),
       this.sacDetector
         ? this.sacDetector.detect({ imageName: resolveWsl3Image(cfg.server) })

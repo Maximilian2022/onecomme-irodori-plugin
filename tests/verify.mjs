@@ -186,6 +186,43 @@ try {
     assert.ok(planCpu.args.includes('CPU'));
   });
 
+  await test('GPU対応判定: AMD・GTX 10シリーズ以前では CUDA 版を避ける', () => {
+    const { isCudaGpu, isModernIntelIgpu, parseComputeCaps } = require('../src/hardware-detector.js');
+    for (const name of ['NVIDIA GeForce RTX 5090', 'NVIDIA GeForce RTX 2060', 'NVIDIA GeForce GTX 1660 SUPER', 'NVIDIA TITAN RTX']) assert.ok(isCudaGpu({ name }), name);
+    for (const name of ['NVIDIA GeForce GTX 1080 Ti', 'NVIDIA GeForce GTX 970', 'NVIDIA GeForce GT 1030', 'NVIDIA TITAN Xp', 'Quadro P2000', 'AMD Radeon RX 7900 XTX', 'Intel(R) Arc(TM) B580 Graphics']) assert.ok(!isCudaGpu({ name }), name);
+    // nvidia-smi の値が取れたら、名前より優先する
+    assert.equal(isCudaGpu({ name: 'NVIDIA GeForce RTX 5090', computeCap: 6.1 }), false);
+    assert.equal(parseComputeCaps('NVIDIA GeForce GTX 1080 Ti, 6.1\r\nNVIDIA GeForce RTX 5090, 12.0\r\n').get('NVIDIA GeForce GTX 1080 Ti'), 6.1);
+    for (const name of ['Intel(R) Graphics', 'Intel(R) Arc(TM) Graphics', 'Intel(R) Arc(TM) 140V GPU (16GB)']) assert.ok(isModernIntelIgpu({ name }), name);
+    for (const name of ['Intel(R) UHD Graphics 630', 'Intel(R) Iris(R) Xe Graphics', 'AMD Radeon(TM) Graphics']) assert.ok(!isModernIntelIgpu({ name }), name);
+
+    const cm = new ConfigManager({ pluginDir: path.join(tmpDir, 'gpu') });
+    const sm = new ServerManager({ pluginDir: path.join(tmpDir, 'gpu'), configManager: cm, logger: new RingLogger(20) });
+    const both = { installed: true, speechCppInstalled: true, speechExePath: 'C:\\speech\\speech.exe' };
+    const serverOnly = { installed: true, speechCppInstalled: false };
+    const sac = (state, imageBuilt) => ({ sac: { state }, wsl3: { available: true, wslcPath: 'C:\\Program Files\\WSL\\wslc.exe', imageBuilt } });
+    const plan = (server, name, install, sacInfo) => sm.resolveExecutionPlan(
+      cm.update({ server: { backend: 'auto', computeDevice: 'auto', ...server } }).config,
+      { dgpus: [{ name }], igpus: [{ name: 'Intel(R) UHD Graphics 630' }], vulkanDevices: [{ id: 'Vulkan0', name, kind: 'dgpu' }] }, install, sacInfo);
+    for (const name of ['NVIDIA GeForce GTX 1080 Ti', 'AMD Radeon RX 7900 XTX']) {
+      for (const computeDevice of ['auto', 'dgpu']) {
+        const vulkan = plan({ computeDevice }, name, both, sac('off', false));
+        assert.deepEqual([vulkan.activeBackend, vulkan.effectiveDevice], ['speech-cpp', 'dgpu']);
+        assert.ok(vulkan.args.includes('Vulkan0'));
+        const native = plan({ computeDevice }, name, serverOnly, sac('off', false));
+        assert.deepEqual([native.activeBackend, native.effectiveDevice, native.env.IRODORI_MODEL_DEVICE], ['irodori-server', 'cpu', 'cpu']);
+        const wsl = plan({ computeDevice, backend: 'wsl3' }, name, both, sac('on', true));
+        assert.equal(wsl.effectiveDevice, 'cpu');
+        assert.ok(!wsl.args.includes('--gpus') && wsl.args.includes('IRODORI_MODEL_DEVICE=cpu') && wsl.args.includes('IRODORI_MODEL_PRECISION=fp32'));
+        assert.match(wsl.deviceReason, /対応していない/);
+        // SAC に止められる speech.exe ではなく、WSL 3 のセットアップへ案内する
+        assert.equal(plan({ computeDevice }, name, both, sac('on', false)).activeBackend, 'wsl3');
+      }
+      assert.equal(plan({ backend: 'irodori-server' }, name, both, sac('off', false)).effectiveDevice, 'cpu');
+    }
+    assert.ok(plan({ backend: 'wsl3' }, 'NVIDIA GeForce RTX 5090', both, sac('on', true)).args.includes('--gpus'));
+  });
+
   // 5. TtsClient: バックエンド別ペイロード差異
   await test('tts-client: irodori-server vs speech-cpp ペイロード差異', () => {
     const logger = new RingLogger(20);
@@ -332,6 +369,8 @@ try {
           ttsPort: mockTtsPort,
           autoStartServer: true,
           warmupOnStart: false,
+          // 稼働中の本物のコンテナを止めないよう、テスト専用の名前にする
+          server: { wsl3ContainerName: 'onecom-irodori-verify' },
         },
         get() { return this.store; },
         set(v) { this.store = v; },
@@ -710,6 +749,109 @@ try {
     await ws.stop();
     assert.ok(Date.now() - t0 < 1000);
     ap.destroy();
+  });
+
+  await test('回帰: speech.exe の起動を SAC に拒否されても止まらず、失敗時は理由を表示', async () => {
+    const childProcess = require('node:child_process');
+    const modules = ['utils', 'hardware-detector'].map((m) => require.resolve(`../src/${m}.js`));
+    const saved = modules.map((m) => require.cache[m]);
+    const original = childProcess.execFile;
+    // Windows は拒否を callback ではなく、その場の例外 (spawn UNKNOWN) で返す
+    childProcess.execFile = () => { throw new Error('spawn UNKNOWN'); };
+    try {
+      modules.forEach((m) => delete require.cache[m]);
+      const { HardwareDetector: Fresh } = require('../src/hardware-detector.js');
+      const hw = await new Fresh().detectHardware({ speechExePath: process.execPath });
+      assert.deepEqual(hw.vulkanDevices, []);
+    } finally {
+      childProcess.execFile = original;
+      modules.forEach((m, i) => { if (saved[i]) require.cache[m] = saved[i]; else delete require.cache[m]; });
+    }
+
+    const dir = path.join(tmpDir, 'sac-spawn');
+    const cm = new ConfigManager({ pluginDir: dir, initialData: { ttsPort: 1, webPort: 18794, server: { backend: 'wsl3' } } });
+    let checkedExe = null;
+    const hardwareDetector = {
+      getCached: () => null,
+      detectHardware: async ({ speechExePath }) => { checkedExe = speechExePath; throw new Error('spawn UNKNOWN'); },
+    };
+    const logger = new RingLogger(20);
+    const sm = new ServerManager({ pluginDir: dir, configManager: cm, logger, hardwareDetector });
+    await sm.start();
+    assert.equal(checkedExe, '');
+    assert.equal(sm.state, 'error');
+    assert.match(sm.lastError, /spawn UNKNOWN/);
+
+    const tc = new TtsClient({ voicesDir: path.join(dir, 'voices'), logger });
+    const ap = new AudioPlayer({ pluginDir: dir, configManager: cm, ttsClient: tc, serverManager: sm, logger });
+    const ws = new WebServer({ pluginDir: dir, configManager: cm, serverManager: sm, ttsClient: tc, audioPlayer: ap, logger });
+    const base = await ws.start();
+    try {
+      const res = await fetch(`${base}/api/test-speech`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: 'テスト' }),
+      });
+      assert.equal(res.status, 503);
+      assert.match((await res.json()).error, /動いていません/);
+    } finally {
+      await ws.stop();
+    }
+  });
+
+  await test('セットアップでのモデル準備・録音とファイルの雑音除去', async () => {
+    const dir = path.join(tmpDir, 'prepare');
+    const cm = new ConfigManager({ pluginDir: dir, initialData: { webPort: 18795, server: { backend: 'wsl3' } } });
+    const logger = new RingLogger(50);
+    const sm = new ServerManager({ pluginDir: dir, configManager: cm, logger });
+
+    // 準備用のコンテナは、本番と別名・ポート非公開・同じ合成設定で動かす
+    const live = sm.buildWsl3RunArgs(cm.get(), null, true);
+    const prep = sm.buildWsl3RunArgs(cm.get(), null, true, true);
+    assert.equal(prep[prep.indexOf('--name') + 1], 'onecom-irodori-tts-setup');
+    assert.ok(!prep.includes('-p') && prep.includes('--gpus'));
+    assert.equal(prep.at(-1), '/app/plugin-scripts/prepare_models.py');
+    const settings = (args) => args.filter((v) => v.startsWith('IRODORI_'));
+    assert.deepEqual(settings(prep), settings(live));
+
+    const mgr = new Wsl3SetupManager({ pluginDir: process.cwd(), configManager: cm, sacDetector: null, logger });
+    const job = { percent: 50, message: '', lastLogLine: '' };
+    const run = (code) => mgr._prepareModels(process.execPath, ['-e', code], job, (l) => { job.lastLogLine = l; });
+    assert.equal(await run("console.log('PREPARE:100:完了')"), '');
+    assert.deepEqual([job.percent, job.message], [99, '完了']);
+    assert.equal(await run("console.log('PREPARE_ERROR:通信エラー');process.exit(1)"), '通信エラー');
+
+    const tc = new TtsClient({ voicesDir: path.join(dir, 'voices'), logger });
+    const ap = new AudioPlayer({ pluginDir: dir, configManager: cm, ttsClient: tc, serverManager: sm, logger });
+    const yt = new YoutubeExtractor({ pluginDir: dir, configManager: cm, logger });
+    const ws = new WebServer({ pluginDir: dir, configManager: cm, serverManager: sm, ttsClient: tc, audioPlayer: ap, youtubeExtractor: yt, logger });
+    const base = await ws.start();
+    const upload = () => fetch(`${base}/api/voices/upload?name=mic&ext=.wav&select=1&clean=1`, { method: 'POST', body: makeDummyWav() });
+    try {
+      // 除去の環境が無いときは、元の音声のまま登録して知らせる
+      const plain = await (await upload()).json();
+      assert.equal(plain.voice.id, 'mic');
+      assert.match(plain.warning, /元の音声のまま/);
+
+      yt.canExtract = () => true;
+      let received = null;
+      yt.buildExtractCommand = (o) => {
+        received = { file: o.inputFile, bytes: fs.readFileSync(o.inputFile).length, removeBgm: o.removeBgm };
+        return { mode: 'native', command: process.execPath, args: ['-e', ''] };
+      };
+      const started = await upload();
+      assert.equal(started.status, 202);
+      let cur = (await started.json()).job;
+      while (cur.status === 'running') {
+        await new Promise((r) => setTimeout(r, 50));
+        cur = (await (await fetch(`${base}/api/voices/youtube/${cur.id}`)).json()).job;
+      }
+      assert.equal(cur.status, 'completed');
+      assert.equal(received.bytes, makeDummyWav().length);
+      assert.equal(received.removeBgm, true);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.ok(!fs.existsSync(received.file)); // 録音の一時ファイルを残さない
+    } finally {
+      await ws.stop();
+    }
   });
 
   await test('server-manager: 二重起動の防止・検出中の停止で起動を中止', async () => {

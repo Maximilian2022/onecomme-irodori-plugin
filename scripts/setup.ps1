@@ -49,12 +49,13 @@ Write-Host "  OK: $(uv --version)" -ForegroundColor Green
 Write-Progress -Activity "onecom-irodori セットアップ" -Status "[2/5] GPU を確認中..." -PercentComplete 25
 Write-Host ""
 Write-Host "[2/5] GPU を確認中..." -ForegroundColor Yellow
-$hasCuda = $false
+. (Join-Path $PSScriptRoot 'gpu-support.ps1')
+$hasCuda = Test-CudaGpu
 try {
     $gpuOut = & nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>$null
     if ($LASTEXITCODE -eq 0 -and $gpuOut) {
-        $hasCuda = $true
         Write-Host "  NVIDIA GPU を検出: $gpuOut" -ForegroundColor Green
+        if (-not $hasCuda) { Write-Host "  この GPU は CUDA 版に対応していないため、CPU 版を導入します（speech.cpp (Vulkan) で GPU を使えます）" -ForegroundColor DarkYellow }
     }
 } catch {}
 
@@ -153,6 +154,36 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "  警告: extractor-venv のパッケージ導入で問題が発生しました。YouTube抽出を使わない場合は問題ありません。" -ForegroundColor DarkYellow
 } else {
     Write-Host "  OK: YouTube 音声抽出・BGM除去環境の準備完了" -ForegroundColor Green
+}
+
+# 初回起動で待たないよう、モデルのダウンロードをここで済ませる
+Write-Host "読み上げモデルを準備中（約5GBのダウンロード）..." -ForegroundColor Yellow
+$serverPython = Join-Path $ServerDir '.venv\Scripts\python.exe'
+$modelSettings = @{
+    IRODORI_HF_CHECKPOINT = 'Aratako/Irodori-TTS-v5-Small-MF'
+    IRODORI_CODEC_REPO = 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder'
+    IRODORI_MODEL_DEVICE = if ($hasCuda) { 'cuda' } else { 'cpu' }
+    IRODORI_CODEC_DEVICE = 'cpu'
+    IRODORI_MODEL_PRECISION = if ($hasCuda) { 'bf16' } else { 'fp32' }
+    IRODORI_CODEC_PRECISION = 'fp32'
+}
+try {
+    foreach ($key in $modelSettings.Keys) { Set-Item "env:$key" $modelSettings[$key] }
+    & $serverPython (Join-Path $PSScriptRoot 'prepare_models.py') --server-python $serverPython --extractor-python $extractorPython
+    if ($LASTEXITCODE -ne 0) { throw "exit code=$LASTEXITCODE" }
+    Write-Host "  OK: 読み上げモデルの準備完了" -ForegroundColor Green
+} catch {
+    Write-Host "  警告: モデルの準備が終わりませんでした。初回起動時に続きを行います: $($_.Exception.Message)" -ForegroundColor DarkYellow
+} finally {
+    foreach ($key in $modelSettings.Keys) { Remove-Item "env:$key" -ErrorAction SilentlyContinue }
+}
+if (Test-Path $speechExe) {
+    try {
+        & $speechExe pull irodori-tts-v5-mf
+        if ($LASTEXITCODE -ne 0) { throw "exit code=$LASTEXITCODE" }
+    } catch {
+        Write-Host "  警告: speech.cpp 用モデルを取得できませんでした。iGPU / CPU で使うときに自動で取得します: $($_.Exception.Message)" -ForegroundColor DarkYellow
+    }
 }
 
 # ffmpeg チェック（無ければ runtime\bin へ自動導入を試行）

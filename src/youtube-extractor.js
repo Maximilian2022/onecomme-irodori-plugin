@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { resolveWsl3Image } = require('./config');
+const { resolveWsl3Image, WSL3_BGM_MODEL_DIR } = require('./config');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { sanitizeVoiceId, parseTimeToSeconds, ensureDir } = require('./utils');
@@ -45,7 +45,7 @@ class YoutubeExtractor {
   /**
    * 実行コマンド（ネイティブ Python / WSL 3 コンテナ）を構築する
    */
-  buildExtractCommand({ url, safeVoiceId, startSec, duration, maxClip, removeBgm, sacInfo = null }) {
+  buildExtractCommand({ url = '', inputFile = '', safeVoiceId, startSec, duration, maxClip, removeBgm, sacInfo = null }) {
     const cfg = this.configManager.get();
     const s = cfg.server || {};
     const pyInfo = this.resolvePython();
@@ -62,10 +62,15 @@ class YoutubeExtractor {
       const args = [
         'run', '--rm',
         '-v', `${this.voicesDir}:/app/voices`,
+        // BGM除去モデルを毎回ダウンロードしないよう、読み上げモデルと同じボリュームに置く
+        '-v', `${s.wsl3HfVolume || 'onecom-irodori-hf'}:/root/.cache/huggingface`,
+        '-v', `${path.dirname(this.scriptPath)}:/app/plugin-scripts`,
+        ...(inputFile ? ['-v', `${path.dirname(inputFile)}:/app/voice-input`] : []),
+        '-e', `AUDIO_SEPARATOR_MODEL_DIR=${WSL3_BGM_MODEL_DIR}`,
         '--entrypoint', '/opt/extractor-venv/bin/python',
         imageName,
-        '/app/yt_voice_extract.py',
-        '--url', url,
+        '/app/plugin-scripts/yt_voice_extract.py',
+        ...(inputFile ? ['--input', `/app/voice-input/${path.basename(inputFile)}`] : ['--url', url]),
         '--output', `/app/voices/${safeVoiceId}.wav`,
         '--start', String(startSec),
         '--duration', String(duration),
@@ -83,7 +88,7 @@ class YoutubeExtractor {
     const localFfmpeg = path.join(this.runtimeDir, 'bin', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
     const args = [
       this.scriptPath,
-      '--url', url,
+      ...(inputFile ? ['--input', inputFile] : ['--url', url]),
       '--output', outputPath,
       '--start', String(startSec),
       '--duration', String(duration),
@@ -98,20 +103,30 @@ class YoutubeExtractor {
     };
   }
 
+  /**
+   * 抽出・雑音除去の環境（WSL 3 イメージ / 専用 venv）が使えるか
+   */
+  canExtract() {
+    return Boolean(this.sacDetector?.getCached()?.wsl3?.imageBuilt) || this.resolvePython().isVenv;
+  }
+
   getJob(jobId) {
     return this.jobs.get(jobId) || null;
   }
 
-  startJob({ url, voiceId, startTime = '0:00', durationSec = 45, removeBgm = true, maxClipSec = 30, autoSelect = true, onComplete = null }) {
+  /**
+   * YouTube の URL、または録音・音声ファイルの中身 (inputBuffer) から参照音声を作る
+   */
+  startJob({ url, inputBuffer = null, voiceId, startTime = '0:00', durationSec = 45, removeBgm = true, maxClipSec = 30, autoSelect = true, onComplete = null }) {
     if (this.activeJobId) {
       const active = this.jobs.get(this.activeJobId);
       if (active && active.status === 'running') {
-        throw new Error('別のYouTube音声抽出が実行中です。完了するまでお待ちください。');
+        throw new Error('別の音声を処理中です。完了するまでお待ちください。');
       }
     }
 
     const trimmedUrl = String(url || '').trim();
-    if (!isValidYoutubeUrl(trimmedUrl)) {
+    if (!inputBuffer && !isValidYoutubeUrl(trimmedUrl)) {
       throw new Error('有効なYouTube URLを入力してください（youtube.com / youtu.be）。');
     }
 
@@ -122,13 +137,26 @@ class YoutubeExtractor {
 
     const duration = Math.max(5, Math.min(120, Math.round(Number(durationSec) || 45)));
     const maxClip = Math.max(5, Math.min(60, Math.round(Number(maxClipSec) || 30)));
-    const safeVoiceId = sanitizeVoiceId(voiceId || `yt_${Date.now()}`);
+    const safeVoiceId = sanitizeVoiceId(voiceId || `${inputBuffer ? 'voice' : 'yt'}_${Date.now()}`);
 
     ensureDir(this.voicesDir);
     const outputPath = path.join(this.voicesDir, `${safeVoiceId}.wav`);
 
+    const jobId = crypto.randomUUID();
+    let inputFile = '';
+    if (inputBuffer) {
+      const inputDir = path.join(this.runtimeDir, 'voice-input', jobId);
+      ensureDir(inputDir);
+      inputFile = path.join(inputDir, 'input.wav');
+      fs.writeFileSync(inputFile, inputBuffer);
+    }
+    const removeInput = () => {
+      if (inputFile) fs.rm(path.dirname(inputFile), { recursive: true, force: true }, () => {});
+    };
+
     const launch = this.buildExtractCommand({
       url: trimmedUrl,
+      inputFile,
       safeVoiceId,
       startSec,
       duration,
@@ -136,7 +164,6 @@ class YoutubeExtractor {
       removeBgm: Boolean(removeBgm),
     });
 
-    const jobId = crypto.randomUUID();
     const job = {
       id: jobId,
       status: 'running',
@@ -144,8 +171,8 @@ class YoutubeExtractor {
       percent: 5,
       step: 'init',
       message: launch.mode === 'wsl3'
-        ? 'WSL 3 コンテナ内で YouTube 音声抽出を準備中（SAC安全）...'
-        : 'YouTube音声抽出を準備しています...',
+        ? 'WSL 3 コンテナ内で音声の処理を準備中（SAC安全）...'
+        : '音声の処理を準備しています...',
       warning: '',
       error: '',
       voiceId: safeVoiceId,
@@ -156,14 +183,23 @@ class YoutubeExtractor {
     this.jobs.set(jobId, job);
     this.activeJobId = jobId;
 
-    this.logger.info(`YouTube声抽出ジョブ開始 (${jobId}, mode=${launch.mode}): voice=${safeVoiceId}, start=${startSec}s, dur=${duration}s, removeBgm=${Boolean(removeBgm)}`);
+    this.logger.info(`${inputBuffer ? '声の雑音除去' : 'YouTube声抽出'}ジョブ開始 (${jobId}, mode=${launch.mode}): voice=${safeVoiceId}, start=${startSec}s, dur=${duration}s, removeBgm=${Boolean(removeBgm)}`);
 
-    const child = spawn(launch.command, launch.args, {
-      cwd: this.pluginDir,
-      env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    let child;
+    try {
+      child = spawn(launch.command, launch.args, {
+        cwd: this.pluginDir,
+        env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (err) {
+      // SAC に起動を拒否されると、その場で例外 (spawn UNKNOWN) になる
+      this.activeJobId = null;
+      this.jobs.delete(jobId);
+      removeInput();
+      throw err;
+    }
 
     let stdoutBuf = '';
     child.stdout.on('data', (chunk) => {
@@ -206,6 +242,7 @@ class YoutubeExtractor {
     });
 
     child.on('error', (err) => {
+      removeInput();
       const sacHit = detectSacBlockError(err.message);
       job.status = 'error';
       job.error = sacHit.blocked
@@ -218,6 +255,7 @@ class YoutubeExtractor {
     });
 
     child.on('exit', (code) => {
+      removeInput();
       job.finishedAt = new Date().toISOString();
       this.activeJobId = null;
       if (code === 0 && fs.existsSync(outputPath)) {
@@ -228,7 +266,7 @@ class YoutubeExtractor {
         if (autoSelect) {
           this.configManager.update({ voice: safeVoiceId });
         }
-        this.logger.info(`YouTube声抽出完了 (${jobId}): ${outputPath}`);
+        this.logger.info(`声の登録完了 (${jobId}): ${outputPath}`);
         if (typeof onComplete === 'function') {
           try {
             onComplete(job);
@@ -243,7 +281,7 @@ class YoutubeExtractor {
           ? `${sacHit.reason} ${sacHit.recommendation}`
           : (stderrAccum.trim().slice(-400) || `抽出に失敗しました (exit code=${code})。`);
         job.message = job.error;
-        this.logger.error(`YouTube声抽出失敗 (${jobId}): ${job.error}`);
+        this.logger.error(`声の登録失敗 (${jobId}): ${job.error}`);
       }
     });
 

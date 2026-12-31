@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execFile } = require('child_process');
+const { safeExecFile } = require('./utils');
 
 // Smart App Control (SAC) ブロックを示す代表的なエラーパターン
 const SAC_BLOCK_PATTERNS = [
@@ -152,7 +152,7 @@ function querySacState() {
     const regExe = fs.existsSync('C:\\Windows\\System32\\reg.exe')
       ? 'C:\\Windows\\System32\\reg.exe'
       : 'reg.exe';
-    execFile(
+    safeExecFile(
       regExe,
       ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\CI\\Policy', '/v', 'VerifiedAndReputablePolicyState'],
       { timeout: 5000, windowsHide: true },
@@ -196,7 +196,7 @@ function parseImageRevision(stdout) {
 
 function queryImageRevision(wslcPath, imageName) {
   return new Promise((resolve) => {
-    execFile(wslcPath, ['image', 'inspect', imageName], { timeout: 8000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+    safeExecFile(wslcPath, ['image', 'inspect', imageName], { timeout: 8000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout) => resolve(err ? null : parseImageRevision(stdout)));
   });
 }
@@ -214,7 +214,7 @@ function queryWslcStatus(wslcPath, imageName) {
       return;
     }
 
-    execFile(wslcPath, ['--version'], { timeout: 6000, windowsHide: true }, (verErr, verOut) => {
+    safeExecFile(wslcPath, ['--version'], { timeout: 6000, windowsHide: true }, (verErr, verOut) => {
       if (verErr && !verOut) {
         resolve({
           available: false,
@@ -226,7 +226,7 @@ function queryWslcStatus(wslcPath, imageName) {
         return;
       }
       const version = parseWslcVersion(verOut);
-      execFile(
+      safeExecFile(
         wslcPath,
         ['images', '--format', 'json'],
         { timeout: 8000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },

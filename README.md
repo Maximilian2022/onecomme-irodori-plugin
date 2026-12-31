@@ -18,12 +18,13 @@
 - **dGPU / iGPU / CPU を選択可能**：
   - **WSL 3 コンテナ（SAC完全対応・おすすめ）**：`wslc.exe` 経由で GPU パススルーまたは CPU 動作
   - **dGPU（専用GPU）**：`Irodori-TTS-Server`（PyTorch CUDA）＋ **`Aratako/Irodori-TTS-v5-Small-MF`** ＋ **`Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder`**（デフォルト `cpu` 実行で省VRAM＆高速デコード）
-  - **iGPU（内蔵GPU）**：ゲーム＋OBS用の dGPU を使わずに合成します。SAC が ON の PC では WSL 3 の **Intel iGPU 版**（PyTorch XPU）、OFF の PC では `nyosegawa/speech.cpp`（Vulkan）で動作します。WSL 3 版は初回だけ GPU 向けコンパイルに数分かかります
+  - **iGPU（内蔵GPU）**：ゲーム＋OBS用の dGPU を使わずに合成します。SAC が ON の PC では WSL 3 の **Intel iGPU 版**（PyTorch XPU）、OFF の PC では `nyosegawa/speech.cpp`（Vulkan）で動作します。WSL 3 版は GPU 向けの初回コンパイルに10分ほどかかりますが、セットアップの中で済ませます
   - **CPU のみ**：GPUを使わずに動作
 - **カンタン3通りの自分の声登録（GUI）**：
   1. 音声ファイルのドラッグ＆ドロップ（WAV / MP3 / FLAC / M4A 等）
   2. その場でマイク録音
-  3. **YouTube URL から指定区間のみ取得し、AIでBGM・雑音を除去して自動登録**（CPU処理でGPU負荷ゼロ）
+  3. YouTube URL から指定区間のみ取得
+  - **どの方法でも、AIでBGM・雑音を除去してから登録します**（CPU処理でGPU負荷ゼロ。ファイルと録音はチェックを外すと元の音声のまま登録）
 - **2つの連携モード**：
   - **プラグイン完結モード（おすすめ）**：PCスピーカー再生、または OBS ブラウザソース（`http://127.0.0.1:18765/player.html`）で音声分離
   - **わんコメ v9 標準 OpenAI TTS 連携モード**：Base URL `http://127.0.0.1:18765/v1` / Model `irodori-tts`
@@ -43,6 +44,7 @@
      - **`[1]` WSL 3 モード（SAC完全対応・Docker不要）**：SAC が ON でも安全に動作し、YouTube BGM除去もコンテナ内で動きます。
      - **`[2]` Windows ネイティブ（SAC が OFF のPC向け）**：SAC が有効だと、未署名の `speech.exe` や Python 仮想環境がブロックされます。dGPU CUDA + iGPU `speech.cpp` + `ffmpeg` を配置先フォルダへ自動導入します。
      - **`[3]` 両方セットアップ** / **`[4]` 後で行う（プラグイン登録のみ）**
+   - 読み上げモデル（約5GB）のダウンロードと初回コンパイルも、ここで済ませます。
 2. わんコメを起動し、**「…」→「連携」→「プラグイン」→「再読み込み」** で **「Irodori ボイスクローン読み上げ」** を **ON** にします。
 3. **http://127.0.0.1:18765/** を開いて、自分の声を登録・テスト読み上げします。
 
@@ -64,6 +66,18 @@
 | **dGPU（専用GPU）** | `Irodori-TTS-Server`（CUDA） | 1秒以内の最速・最高品質重視（Fast-DecoderはCPU実行で省VRAM） |
 | **iGPU（内蔵GPU）** | SAC ON：WSL 3 の Intel iGPU 版 / SAC OFF：`speech.cpp`（Vulkan） | **重いゲーム＋OBS配信中**に dGPU を使いたくない |
 | **CPU のみ** | `speech.cpp` / `Irodori-TTS-Server` | GPUが無い環境・完全にGPUを空けたい環境 |
+
+### 対応する GPU
+
+「自動」では、使えない GPU を避けて次のように動作します。
+
+| GPU | SAC ON（WSL 3） | SAC OFF（ネイティブ） |
+| --- | --- | --- |
+| NVIDIA RTX 20 シリーズ以降 / GTX 16 シリーズ | CUDA（最速） | CUDA（最速） |
+| NVIDIA GTX 10 シリーズ以前・AMD Radeon | Intel iGPU（Core Ultra 世代）があれば iGPU、無ければ CPU | `speech.cpp`（Vulkan） |
+| Intel 内蔵 GPU のみ | Core Ultra 世代は iGPU、それ以前は CPU | `speech.cpp`（Vulkan） |
+
+動作を確認した実機は NVIDIA RTX 5090 と Intel Core Ultra 9 285K の内蔵 GPU です。GTX 10 シリーズ以前と AMD は実機では未確認です。CPU では、コメントから読み上げまで1秒を超えることがあります。
 
 ---
 

@@ -5,6 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { resolveWsl3Image } = require('./config');
+const { isCudaGpu, isModernIntelIgpu } = require('./hardware-detector');
 
 /**
  * .bat / .ps1 を一切経由せず、Microsoft 署名済みの wslc.exe（WSL 3）を直接呼び出して
@@ -183,9 +184,55 @@ class Wsl3SetupManager {
   }
 
   /**
-   * WSL 3 コンテナイメージの自動ビルドを開始する（同時1ジョブ）
+   * ビルドしたイメージで、モデルのダウンロードと GPU の初回コンパイルを済ませる
+   * @returns {Promise<string>} 失敗理由。成功なら空文字
    */
-  async startSetup({ backendExtra = 'auto', autoSwitch = true, noCache = false } = {}) {
+  _prepareModels(wslcExe, args, job, pushLog) {
+    return new Promise((resolve) => {
+      let failure = '';
+      let child;
+      try {
+        child = spawn(wslcExe, args, { cwd: this.pluginDir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      } catch (err) {
+        resolve(err.message);
+        return;
+      }
+      const readLines = (stream) => {
+        let rest = '';
+        stream.setEncoding('utf8'); // 日本語がチャンクの境目で壊れないようにする
+        stream.on('data', (chunk) => {
+          const lines = (rest + chunk).split(/\r?\n/);
+          rest = lines.pop();
+          for (const line of lines) {
+            const progress = line.match(/^PREPARE:(\d+):(.*)$/);
+            if (progress) {
+              job.percent = 50 + Math.round(Number(progress[1]) * 0.49);
+              job.message = progress[2];
+            }
+            const error = line.match(/^PREPARE_ERROR:(.*)$/);
+            if (error) failure = error[1];
+            pushLog(line);
+          }
+        });
+      };
+      readLines(child.stdout);
+      readLines(child.stderr);
+      child.on('error', (err) => resolve(err.message));
+      child.on('close', (code) => resolve(code === 0 ? '' : (failure || `exit code=${code}: ${job.lastLogLine}`)));
+    });
+  }
+
+  /**
+   * WSL 3 コンテナイメージのビルドと、モデルの準備を開始する（同時1ジョブ）
+   * @param {Object} [options]
+   * @param {(cfg: Object, useGpu: boolean) => string[]} [options.buildPrepareArgs] モデル準備用の wslc 引数。省略時は準備しない
+   * @param {() => Promise<void>} [options.beforePrepare] GPU を空けるため、動作中のサーバーを止める処理
+   * @param {() => void} [options.afterFinish] ビルド成功後、すべて終わったときに呼ぶ
+   */
+  async startSetup({
+    backendExtra = 'auto', autoSwitch = true, noCache = false,
+    buildPrepareArgs = null, beforePrepare = async () => {}, afterFinish = () => {},
+  } = {}) {
     if (this.activeJobId) {
       const active = this.jobs.get(this.activeJobId);
       if (active && active.status === 'running') {
@@ -203,13 +250,17 @@ class Wsl3SetupManager {
     }
 
     let extra = backendExtra;
+    const hw = this.hardwareDetector
+      ? await this.hardwareDetector.detectHardware()
+      : { dgpus: [], igpus: [] };
+    const hasCuda = (hw.dgpus || []).some(isCudaGpu);
     if (extra === 'auto' || !['cu128', 'cpu', 'igpu'].includes(extra)) {
-      const hw = this.hardwareDetector
-        ? await this.hardwareDetector.detectHardware()
-        : { dgpus: [], igpus: [] };
       const hasIntelIgpu = (hw.igpus || []).some((g) => /intel/i.test(`${g.name} ${g.vendor}`));
-      const hasNvidia = (hw.dgpus || []).some((g) => /nvidia|geforce|rtx|gtx/i.test(`${g.name} ${g.vendor}`));
-      extra = s.computeDevice === 'igpu' && hasIntelIgpu ? 'igpu' : (hasNvidia ? 'cu128' : 'cpu');
+      // CUDA 版が動かない PC では、新しい Intel iGPU があれば使い、無ければ CPU 版にする
+      const useIgpu = s.computeDevice === 'igpu'
+        ? hasIntelIgpu
+        : !hasCuda && s.computeDevice !== 'cpu' && (hw.igpus || []).some(isModernIntelIgpu);
+      extra = useIgpu ? 'igpu' : (hasCuda ? 'cu128' : 'cpu');
     }
 
     // iGPU 版は専用イメージ。ビルドした版に合わせて使用デバイスも切り替える
@@ -247,25 +298,26 @@ class Wsl3SetupManager {
       if (job.logs.length > 40) {
         job.logs.splice(0, job.logs.length - 40);
       }
+      if (job.step === 'models') return; // ここから先の進捗は _prepareModels が決める
       // ステップ文字列から簡易進捗推定
       if (/Step \d+\/\d+|#\d+ \[/i.test(trimmed)) {
-        job.percent = Math.min(92, job.percent + 4);
+        job.percent = Math.min(50, job.percent + 2);
       }
       if (/git clone/i.test(trimmed)) {
         job.step = 'clone';
-        job.percent = Math.max(job.percent, 30);
+        job.percent = Math.max(job.percent, 20);
         job.message = 'Irodori-TTS-Server をコンテナ内に取得中...';
       } else if (/uv sync/i.test(trimmed)) {
         job.step = 'deps';
-        job.percent = Math.max(job.percent, 48);
+        job.percent = Math.max(job.percent, 28);
         job.message = `PyTorch (${extra}) と依存パッケージを導入中（初回は数分かかります）...`;
       } else if (/audio-separator/i.test(trimmed)) {
         job.step = 'extractor';
-        job.percent = Math.max(job.percent, 75);
+        job.percent = Math.max(job.percent, 40);
         job.message = 'YouTube 音声抽出＆BGM除去環境を導入中...';
       } else if (/exporting to image|writing image|naming to/i.test(trimmed)) {
         job.step = 'export';
-        job.percent = Math.max(job.percent, 92);
+        job.percent = Math.max(job.percent, 48);
         job.message = 'コンテナイメージを保存中...';
       }
     };
@@ -325,8 +377,6 @@ class Wsl3SetupManager {
       });
 
       child.on('exit', async (code) => {
-        job.finishedAt = new Date().toISOString();
-        this.activeJobId = null;
         if (code === 0) {
           // 置き換えられた自分の古いイメージを消す（1つ30GB近くあるため）。使用中なら残る
           if (oldImageId && oldImageId !== await this._imageId(wslcExe, imageName)) {
@@ -336,12 +386,34 @@ class Wsl3SetupManager {
           if (autoSwitch) {
             this.configManager.update({ server: { backend: 'wsl3', computeDevice } });
           }
+          let prepareError = '';
+          if (buildPrepareArgs) {
+            job.step = 'models';
+            job.percent = 50;
+            job.message = 'モデルを準備中...';
+            try {
+              await beforePrepare();
+              const next = { ...cfg, server: { ...s, backend: 'wsl3', computeDevice } };
+              const useGpu = (extra === 'igpu' || (extra === 'cu128' && hasCuda)) && computeDevice !== 'cpu' && s.wsl3UseGpu !== 'never';
+              prepareError = await this._prepareModels(wslcExe, buildPrepareArgs(next, useGpu), job, pushLog);
+            } catch (err) {
+              prepareError = err.message;
+            }
+          }
+          job.finishedAt = new Date().toISOString();
+          this.activeJobId = null;
           job.status = 'completed';
           job.step = 'done';
           job.percent = 100;
-          job.message = `WSL 3 イメージ (${imageName}) の自動セットアップが完了しました！`;
-          this.logger.info(job.message);
+          // イメージはできているので、モデルの準備だけの失敗なら使い始められる（初回起動時に続きを行う）
+          job.message = prepareError
+            ? `セットアップは完了しましたが、モデルの準備が終わりませんでした。初回起動時に続きを行います（${prepareError}）`
+            : 'セットアップが完了しました！';
+          this.logger[prepareError ? 'warn' : 'info'](job.message);
+          afterFinish();
         } else {
+          job.finishedAt = new Date().toISOString();
+          this.activeJobId = null;
           job.status = 'error';
           job.error = `ビルドに失敗しました (exit code=${code}): ${lastErr}`;
           job.message = job.error;

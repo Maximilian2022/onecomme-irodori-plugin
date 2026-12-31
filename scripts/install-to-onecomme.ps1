@@ -195,16 +195,19 @@ if ($SelectedMode -eq 'ask') {
     }
 }
 
+. (Join-Path $PSScriptRoot 'gpu-support.ps1')
+$HasCuda = Test-CudaGpu
+
 # Intel iGPU がある PC では、ゲーム用 GPU を使わない iGPU 版も選べる（既定は現在の設定）
 $UseIgpu = $Wsl3Device -eq 'igpu'
 if ($SelectedMode -in @('wsl3', 'both') -and $HasWsl3 -and $Wsl3Device -eq 'ask') {
     $hasIntelIgpu = [bool](Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match 'Intel' -and $_.Name -notmatch 'Arc\(TM\) [AB]\d' })
     if ($hasIntelIgpu) {
-        $defaultGpu = if ($SavedDevice -eq 'igpu') { '2' } else { '1' }
+        $defaultGpu = if ($SavedDevice -eq 'igpu' -or (-not $HasCuda -and (Test-ModernIntelIgpu))) { '2' } else { '1' }
         Write-Host ""
         Write-Host "WSL 3 で使う GPU を選んでください：" -ForegroundColor Yellow
-        Write-Host "  [1] 自動（NVIDIA GPU があれば使用・最速）"
+        Write-Host "  [1] 自動（$(if ($HasCuda) { 'NVIDIA GPU を使用・最速' } else { '対応する NVIDIA GPU が無いため CPU を使用' })）"
         Write-Host "  [2] Intel iGPU（ゲーム優先。ゲーム用 GPU を使いません）"
         $gpuAns = (Read-Host "選択してください [Enter=$defaultGpu]").Trim()
         if (-not $gpuAns) { $gpuAns = $defaultGpu }
@@ -219,12 +222,7 @@ function Invoke-Wsl3Setup {
         return $false
     }
 
-    $hasCuda = $false
-    try {
-        $null = & nvidia-smi --query-gpu=name --format=csv,noheader 2>$null
-        if ($LASTEXITCODE -eq 0) { $hasCuda = $true }
-    } catch {}
-    $extra = if ($UseIgpu) { 'igpu' } elseif ($hasCuda) { 'cu128' } else { 'cpu' }
+    $extra = if ($UseIgpu) { 'igpu' } elseif ($HasCuda) { 'cu128' } else { 'cpu' }
     $variant = Get-Wsl3Variant -UseIgpu $UseIgpu
     $Wsl3ImageName = $variant.Image
 
@@ -263,6 +261,42 @@ function Invoke-Wsl3Setup {
         $stateObj['server']['computeDevice'] = 'auto'
     }
     $stateObj | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $statePath -Encoding UTF8
+
+    # 初回起動で待たないよう、モデルのダウンロードと GPU の初回コンパイルをここで済ませる
+    # （設定は src/server-manager.js の buildWsl3RunArgs と揃えること）
+    Write-Host ""
+    Write-Host "読み上げモデルを準備します（約5GBのダウンロード。iGPU 版は初回コンパイルに10分ほどかかります）..." -ForegroundColor Cyan
+    $checkpoint = $stateObj['server']['hfCheckpoint'] ?? 'Aratako/Irodori-TTS-v5-Small-MF'
+    $codecRepo = $stateObj['server']['codecRepo'] ?? 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder'
+    $useGpu = $extra -ne 'cpu'
+    $modelDevice = if ($UseIgpu) { 'xpu' } elseif ($useGpu) { 'auto' } else { 'cpu' }
+    $prepArgs = @('run', '--rm', '--name', 'onecom-irodori-tts-setup')
+    if ($useGpu) { $prepArgs += @('--gpus', 'all') }
+    $prepArgs += @('-v', "$(Join-Path $TargetDir 'scripts'):/app/plugin-scripts", '-v', "${Wsl3HfVolume}:/root/.cache/huggingface")
+    foreach ($pair in @(
+        "IRODORI_HF_CHECKPOINT=$checkpoint", "IRODORI_CODEC_REPO=$codecRepo",
+        "IRODORI_MODEL_DEVICE=$modelDevice", "IRODORI_CODEC_DEVICE=$(if ($UseIgpu) { 'xpu' } else { 'cpu' })",
+        "IRODORI_MODEL_PRECISION=$(if ($useGpu) { 'bf16' } else { 'fp32' })", 'IRODORI_CODEC_PRECISION=fp32',
+        'IRODORI_SDPA_CUDNN=0', "IRODORI_EMPTY_CACHE_INTERVAL=$(if ($UseIgpu) { 0 } else { 5 })",
+        'AUDIO_SEPARATOR_MODEL_DIR=/root/.cache/huggingface/audio-separator-models'
+    )) { $prepArgs += @('-e', $pair) }
+    $prepArgs += @('--entrypoint', 'python3', $Wsl3ImageName, '/app/plugin-scripts/prepare_models.py')
+    $prepareError = ''
+    & $WslcPath @prepArgs 2>&1 | ForEach-Object {
+        $line = "$_"
+        if ($line -match '^PREPARE:(\d+):(.*)$') {
+            Write-Progress -Activity "読み上げモデルの準備" -Status $Matches[2] -PercentComplete ([int]$Matches[1])
+        } elseif ($line -match '^PREPARE_ERROR:(.*)$') {
+            $prepareError = $Matches[1]
+        }
+    }
+    $prepareExit = $LASTEXITCODE
+    Write-Progress -Activity "読み上げモデルの準備" -Completed
+    if ($prepareExit -eq 0) {
+        Write-Host "OK: 読み上げモデルの準備完了" -ForegroundColor Green
+    } else {
+        Write-Host "警告: モデルの準備が終わりませんでした。初回起動時に続きを行います。$prepareError" -ForegroundColor Yellow
+    }
 
     Write-Host "OK: WSL 3 セットアップ完了（自動で WSL 3 モードに設定しました）！" -ForegroundColor Green
     return $true
