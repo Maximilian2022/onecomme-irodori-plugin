@@ -577,6 +577,18 @@
 
         <div class="card">
           <div class="card-head">
+            <h2>不具合を報告するとき</h2>
+          </div>
+          <p class="muted small">版、GPU、設定、ログを1つのテキストファイルにまとめます。コメントの本文、声の名前、Windows のユーザー名などは自動で伏せます。保存するだけで、どこにも送信しません。</p>
+          <div class="actions-row" style="flex-wrap:wrap;">
+            <button class="btn btn-primary" id="btn-save-diagnostics">💾 診断ログを保存</button>
+            <a class="btn" href="https://github.com/Maximilian2022/onecomme-irodori-plugin/issues/new?template=bug_report.yml" target="_blank" rel="noopener">GitHub で報告する</a>
+          </div>
+          <p class="muted small">報告の画面へ、保存したファイルをドラッグして添付します。その前にファイルを開き、伏せたい内容が残っていないかご確認ください。</p>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
             <h2>セットアップ診断</h2>
           </div>
           <div id="diag-grid" class="hw-grid"></div>

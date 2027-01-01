@@ -126,11 +126,21 @@ function clampNumber(value, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 
+// 診断ログで伏せる部分の目印（画面には見えない文字）
+const PRIVATE_MARK = '\u2063';
+const PRIVATE_TEXT = new RegExp(`${PRIVATE_MARK}[^${PRIVATE_MARK}]*${PRIVATE_MARK}`, 'g');
+
+/** コメントの本文や声の名前をログに書くときに使う。設定画面では読め、診断ログでは伏せられる */
+function privateText(value) {
+  return PRIVATE_MARK + String(value ?? '').replaceAll(PRIVATE_MARK, '') + PRIVATE_MARK;
+}
+
 /**
  * 最新N件のログをメモリに保持しつつコンソールへ出力するリングロガー
  */
 class RingLogger {
   constructor(maxEntries = 200, prefix = '[onecom-irodori]') {
+    this.important = []; // 合成サーバーの定型の記録に押し流されないよう、別に残す分
     this.maxEntries = maxEntries;
     this.prefix = prefix;
     this.entries = [];
@@ -159,6 +169,10 @@ class RingLogger {
     if (this.entries.length > this.maxEntries) {
       this.entries.splice(0, this.entries.length - this.maxEntries);
     }
+    if (!message.startsWith('[TTS]') || /error|exception|traceback|out of memory|failed/i.test(message)) {
+      this.important.push(entry);
+      if (this.important.length > this.maxEntries) this.important.shift();
+    }
     const line = `${this.prefix} [${level.toUpperCase()}] ${message}`;
     if (level === 'error') {
       console.error(line);
@@ -186,8 +200,15 @@ class RingLogger {
     return this.entries.slice(-n);
   }
 
+  /** 直近の記録と、それより前の重要な記録を、時刻順にまとめて返す */
+  getReportEntries() {
+    const recent = new Set(this.entries);
+    return [...this.important.filter((e) => !recent.has(e)), ...this.entries];
+  }
+
   clear() {
     this.entries = [];
+    this.important = [];
   }
 }
 
@@ -273,6 +294,8 @@ function safeExecFile(file, args, options, callback) {
 }
 
 module.exports = {
+  PRIVATE_TEXT,
+  privateText,
   safeExecFile,
   sanitizeVoiceId,
   parseTimeToSeconds,

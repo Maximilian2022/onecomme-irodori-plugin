@@ -1199,6 +1199,25 @@ async function fetchLogs() {
   }
 }
 
+$('btn-save-diagnostics').addEventListener('click', async (e) => {
+  const button = e.currentTarget;
+  button.disabled = true;
+  try {
+    const res = await fetch('/api/diagnostics');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await res.blob());
+    link.download = res.headers.get('Content-Disposition').match(/filename="([^"]+)"/)[1];
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    showToast(`「${link.download}」を保存しました`);
+  } catch (err) {
+    showToast(`保存できませんでした: ${err.message}`);
+  } finally {
+    button.disabled = false;
+  }
+});
+
 $('btn-copy-logs').addEventListener('click', async () => {
   await navigator.clipboard.writeText($('log-box').textContent || '');
   showToast('ログをコピーしました');

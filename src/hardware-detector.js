@@ -188,7 +188,7 @@ function buildRecommendation(hw) {
   if (hasDgpu && hasIgpu) {
     return {
       device: 'dgpu',
-      message: `高速重視なら dGPU (${hw.dgpus[0].name} / v5-Small-MF + Fast-Decoder CPU)、ゲーム＋OBS負荷ゼロ重視なら iGPU (${hw.igpus[0].name} / speech.cpp Vulkan) がおすすめです。`,
+      message: `応答の速さを優先するなら dGPU (${hw.dgpus[0].name})、ゲーム用の GPU を空けておきたいなら iGPU (${hw.igpus[0].name}) がおすすめです。`,
     };
   }
   if (hasDgpu) {

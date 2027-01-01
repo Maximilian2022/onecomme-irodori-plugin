@@ -5,7 +5,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { safeUnlink, resolvePowerShellExe } = require('./utils');
+const { safeUnlink, resolvePowerShellExe, privateText } = require('./utils');
 const { preprocessText, splitForPlayback } = require('./tts-client');
 
 // 待機が1件増えるごとの話速の上げ幅（急に変わって聞こえないよう、少しずつ上げる）
@@ -190,7 +190,7 @@ class AudioPlayer {
     }
     const badge = entry.queued ? '順番待ち' : (entry.withinTarget ? 'OK' : 'OVER');
     this.logger.info(
-      `読み上げ開始レイテンシ [${badge}]: 合計 ${entry.totalMs}ms (合成 ${entry.synthMs}ms / 待機 ${entry.queueWaitMs}ms) 「${entry.text}」`
+      `読み上げ開始レイテンシ [${badge}]: 合計 ${entry.totalMs}ms (合成 ${entry.synthMs}ms / 待機 ${entry.queueWaitMs}ms) 「${privateText(entry.text)}」`
     );
     return entry;
   }
@@ -206,7 +206,7 @@ class AudioPlayer {
     while (maxQueue > 0 && this.pendingQueue.filter(isComment).length + this.readyQueue.filter(isComment).length >= maxQueue) {
       const queue = this.pendingQueue.some(isComment) ? this.pendingQueue : this.readyQueue;
       const [dropped] = queue.splice(queue.findIndex(isComment), 1);
-      this.logger.warn(`キュー上限 (${maxQueue}) 超過のため古いコメントをスキップ: ${dropped.text.slice(0, 20)}`);
+      this.logger.warn(`キュー上限 (${maxQueue}) 超過のため古いコメントをスキップ: ${privateText(dropped.text.slice(0, 20))}`);
     }
 
     this.pendingQueue.push({
@@ -274,7 +274,7 @@ class AudioPlayer {
       this._current.replay = false;
       this._stopPlayback();
     }
-    this.logger.info(`1件スキップしました: ${target.text.slice(0, 20)}`);
+    this.logger.info(`1件スキップしました: ${privateText(target.text.slice(0, 20))}`);
     return true;
   }
 

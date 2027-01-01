@@ -11,7 +11,7 @@ import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { sanitizeVoiceId, parseTimeToSeconds, RingLogger, findPwsh, removeStaleAudio } = require('../src/utils.js');
+const { sanitizeVoiceId, parseTimeToSeconds, RingLogger, findPwsh, removeStaleAudio, privateText } = require('../src/utils.js');
 const { DEFAULT_CONFIG, ConfigManager, requiresServerRestart } = require('../src/config.js');
 const { classifyGpu, parseSpeechDevicesOutput, selectVulkanDevice } = require('../src/hardware-detector.js');
 const {
@@ -27,6 +27,7 @@ const { Wsl3SetupManager } = require('../src/wsl3-setup.js');
 const { Updater, disarmOldBackups, readZip, compareVersions, MANAGED_ENTRIES } = require('../src/updater.js');
 const { AudioPlayer, prepareWav, autoSpeed } = require('../src/audio-player.js');
 const { normalizeVoiceRules, resolveVoiceOverrides, RecentCommenters } = require('../src/voice-rules.js');
+const { createSanitizer, buildDiagnosticsReport } = require('../src/diagnostics.js');
 const { YoutubeExtractor, isValidYoutubeUrl } = require('../src/youtube-extractor.js');
 const { WebServer } = require('../src/web-server.js');
 const plugin = require('../plugin.js');
@@ -729,6 +730,49 @@ try {
     recent.add({ service: 'niconama', data: { userId: 'x', isAnonymous: true } });
     assert.strictEqual(recent.list().length, 50);
     assert.strictEqual(recent.list()[0].name, '改名');
+  });
+
+  await test('診断ログ: 個人に関わる部分を伏せ、重要な記録を残す', async () => {
+    const clean = createSanitizer({ voiceNames: ['閣下', 'v'], userName: 'taro', hostName: 'TARO-PC' });
+    const cases = {
+      'C:\\Users\\Taro Yamada\\AppData\\x.js': 'C:\\Users\\[ユーザー]\\AppData\\x.js',
+      '{"d":"C:\\\\Users\\\\other\\\\a"}': '{"d":"C:\\\\Users\\\\[ユーザー]\\\\a"}',
+      'speech synthesis started: voice=v format=wav': 'speech synthesis started: voice=[声] format=wav',
+      'ジョブ開始 (1): voice=ある 声, start=0s': 'ジョブ開始 (1): voice=[声], start=0s',
+      'saved /app/voices/消した声.wav': 'saved /app/voices/[声].wav',
+      '声は閣下です v5 taro@example.com TARO-PC taro': '声は[声]です v5 [メールアドレス] [PC名] [ユーザー]',
+      'see https://youtu.be/abcdefghijk?t=1 [youtube] abcdefghijk: unavailable': 'see [YouTube の URL] [youtube] [動画]: unavailable',
+      '応答エラー (422): {"input":"秘密の\\"本文': '応答エラー (422): {"input":"[省略]"',
+      'PCI\\VEN_10DE&DEV_2B85&REV_A1\\F24596CF4E2D': 'PCI\\VEN_10DE&DEV_2B85&REV_A1\\[省略]',
+      '"PCI\\\\VEN_8086&DEV_1\\\\3&115&0&10"': '"PCI\\\\VEN_8086&DEV_1\\\\[省略]"',
+      'token hf_abcdefghijklmnopqrstu': 'token [トークン]',
+    };
+    for (const [from, to] of Object.entries(cases)) assert.equal(clean(from), to);
+
+    const dir = path.join(tmpDir, 'diag');
+    const logger = new RingLogger(50);
+    logger.error('最初のエラー');
+    logger.info(`読んだ文「${privateText('秘密\u2063のコメント')}」`);
+    for (let i = 0; i < 80; i++) logger.info(`[TTS] 定型${i}`);
+    const cm = new ConfigManager({ pluginDir: dir, initialData: {
+      voice: '秘密の声', styleCaption: '秘密の指示', voiceRules: { users: [{ userId: 'secret-id', name: '秘密の人' }] },
+    } });
+    const tc = new TtsClient({ voicesDir: path.join(dir, 'voices'), logger });
+    fs.writeFileSync(path.join(dir, 'voices', '秘密の声.wav'), makeDummyWav());
+    const sm = new ServerManager({ pluginDir: dir, configManager: cm, logger, ttsClient: tc });
+    sm.lastError = '秘密の声 を読み込めません';
+    const ap = new AudioPlayer({ pluginDir: dir, configManager: cm, ttsClient: tc, serverManager: sm, logger });
+    ap.recordLatency({ synthMs: 1, queueWaitMs: 1, totalMs: 2, text: '秘密の本文' });
+    const report = await buildDiagnosticsReport({
+      pluginDir: dir, configManager: cm, serverManager: sm, audioPlayer: ap, ttsClient: tc, logger, version: '9.9.9',
+      hardwareDetector: { getCached: () => { throw new Error('検出失敗'); } },
+    });
+    assert.ok(!/秘密|secret-id/.test(report), '本文・声・人の名前を含まない');
+    assert.ok(!report.includes('\u2063'));
+    for (const s of ['9.9.9', '最初のエラー', '定型79', '取得できませんでした: 検出失敗', '[声] を読み込めません']) assert.ok(report.includes(s), s);
+    assert.ok(!report.includes('定型5\r\n'), '古い定型の記録は残さない');
+    assert.ok(report.indexOf('最初のエラー') < report.indexOf('定型79'));
+    ap.destroy();
   });
 
   await test('updater: 確認・照合・入れ替え・復元（声と設定は残す）', async () => {

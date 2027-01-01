@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const { EventEmitter } = require('events');
-const { ensureDir, safeUnlink } = require('./utils');
+const { ensureDir, safeUnlink, privateText } = require('./utils');
 const { ruleVoices } = require('./voice-rules');
 const { selectVulkanDevice } = require('./hardware-detector');
 const { detectSacBlockError, detectSacExitCode, resolveWslcPath } = require('./sac-detector');
@@ -315,7 +315,7 @@ class ServerManager extends EventEmitter {
       const ext = path.extname(entry.name).toLowerCase();
       if (ext !== '.wav') {
         if (VOICE_AUDIO_EXTS.has(ext)) {
-          this.logger.warn(`speech.cpp は WAV の参照音声のみ対応のため「${entry.name}」は使えません。設定画面から登録し直すと WAV に変換されます。`);
+          this.logger.warn(`speech.cpp は WAV の参照音声のみ対応のため「${privateText(entry.name)}」は使えません。設定画面から登録し直すと WAV に変換されます。`);
         }
         continue;
       }
@@ -330,7 +330,7 @@ class ServerManager extends EventEmitter {
           const wavStat = fs.statSync(wavPath);
           const needBuild = !fs.existsSync(cachePath) || fs.statSync(cachePath).mtimeMs < wavStat.mtimeMs;
           if (needBuild) {
-            this.logger.info(`speech.cpp 参照音声キャッシュを作成中: ${id} → .voice.gguf`);
+            this.logger.info(`speech.cpp 参照音声キャッシュを作成中: ${privateText(id)} → .voice.gguf`);
             execFileSync(speechExe, ['voice', model, wavPath, cachePath], {
               timeout: 60000,
               windowsHide: true,
@@ -341,7 +341,7 @@ class ServerManager extends EventEmitter {
             refPath = cachePath;
           }
         } catch (err) {
-          this.logger.warn(`参照音声キャッシュ作成失敗のため元WAVを使用します (${id}): ${err.message}`);
+          this.logger.warn(`参照音声キャッシュ作成失敗のため元WAVを使用します (${privateText(id)}): ${err.message}`);
           refPath = wavPath;
         }
       }
@@ -722,7 +722,7 @@ class ServerManager extends EventEmitter {
       try {
         await this.ttsClient.synthesize('あ', cfg, { skipPreprocess: true, voice }, this.activeBackend, this.getBaseUrl(cfg));
       } catch (err) {
-        this.logger.warn(`声「${voice}」を準備できませんでした: ${err.message}`);
+        this.logger.warn(`声「${privateText(voice)}」を準備できませんでした: ${err.message}`);
       }
     }
   }

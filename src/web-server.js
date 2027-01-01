@@ -5,7 +5,8 @@ const http = require('http');
 const path = require('path');
 const { URL } = require('url');
 const { STYLE_PRESETS, MODEL_PRESETS, CODEC_PRESETS, SPEECH_MODEL_PRESETS, resolveWsl3Image } = require('./config');
-const { sanitizeVoiceId } = require('./utils');
+const { sanitizeVoiceId, privateText } = require('./utils');
+const { buildDiagnosticsReport } = require('./diagnostics');
 const { ruleVoices } = require('./voice-rules');
 const { version: PLUGIN_VERSION } = require('../package.json');
 
@@ -402,6 +403,19 @@ class WebServer {
       return this._sendJson(res, 200, { entries: this.logger.getEntries(limit) });
     }
 
+    // 不具合の報告に添える記録
+    if (req.method === 'GET' && pathname === '/api/diagnostics') {
+      const report = await buildDiagnosticsReport({ ...this, version: PLUGIN_VERSION });
+      const stamp = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Disposition': `attachment; filename="onecomme-irodori-log-${stamp}.txt"`,
+        'Cache-Control': 'no-store',
+      });
+      res.end(report);
+      return;
+    }
+
     // 設定取得・更新
     if (req.method === 'GET' && pathname === '/api/config') {
       return this._sendJson(res, 200, { config: this.configManager.get() });
@@ -485,7 +499,7 @@ class WebServer {
       if (parsed.searchParams.get('select') === '1' || !this.configManager.get().voice) {
         this.configManager.update({ voice: saved.id });
       }
-      this.logger.info(`ボイスを登録しました: ${saved.filename} (${saved.size} bytes)`);
+      this.logger.info(`ボイスを登録しました: ${privateText(saved.filename)} (${saved.size} bytes)`);
       this._onVoicesChanged();
       return this._sendJson(res, 200, {
         voice: saved,
@@ -521,7 +535,7 @@ class WebServer {
         const rest = this.ttsClient.listVoices();
         this.configManager.update({ voice: rest[0] ? rest[0].id : '' });
       }
-      this.logger.info(`ボイスを削除しました: ${rawId}`);
+      this.logger.info(`ボイスを削除しました: ${privateText(rawId)}`);
       this._onVoicesChanged();
       return this._sendJson(res, 200, {
         deleted: true,

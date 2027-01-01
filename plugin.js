@@ -75,7 +75,7 @@ const plugin = {
     }
 
     const pluginDir = context.dir ? path.resolve(context.dir) : __dirname;
-    const logger = new RingLogger(200, '[onecom-irodori]');
+    const logger = new RingLogger(1000, '[onecom-irodori]');
     const staleCount = removeStaleAudio(pluginDir);
     if (staleCount > 0) logger.info(`前回の終了時に残った一時音声を ${staleCount} 件削除しました。`);
     const configManager = new ConfigManager({
