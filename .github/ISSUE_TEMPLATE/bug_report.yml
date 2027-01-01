@@ -1,0 +1,43 @@
+name: 不具合の報告
+description: 期待どおりに動かないとき
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: 先に[「困ったときは」](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/docs/TROUBLESHOOTING.md)をご確認ください。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 起きていること
+      description: 行った操作と、その結果をお書きください。
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: プラグインの版
+      placeholder: 1.1.2
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU
+      placeholder: NVIDIA GeForce RTX 4070
+  - type: dropdown
+    id: backend
+    attributes:
+      label: 動作方式
+      options: [WSL 3, Windows ネイティブ, わからない]
+  - type: dropdown
+    id: sac
+    attributes:
+      label: Smart App Control
+      description: 設定画面の「省負荷・GPU」タブで確認できます。
+      options: ["ON", 評価モード, "OFF", わからない]
+  - type: textarea
+    id: logs
+    attributes:
+      label: ログ
+      description: 「ログ・診断」タブの「コピー」で取得できます。コメントの内容やユーザー名など、伏せたい部分は消してから貼り付けてください。
+      render: text

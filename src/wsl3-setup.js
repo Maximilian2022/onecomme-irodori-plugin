@@ -5,6 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { resolveWsl3Image } = require('./config');
+const { findPwsh, safeExecFile } = require('./utils');
 const { isCudaGpu, isModernIntelIgpu } = require('./hardware-detector');
 
 /**
@@ -42,31 +43,25 @@ class Wsl3SetupManager {
   }
 
   /**
-   * `wsl.exe --update` を試行する（管理者権限不足時はコマンドを案内）
+   * WSL 3 を導入・更新する（管理者の確認画面が出る）
    */
   runWslUpdate() {
     return new Promise((resolve) => {
-      const wslExe = fs.existsSync('C:\\Windows\\System32\\wsl.exe')
-        ? 'C:\\Windows\\System32\\wsl.exe'
-        : 'wsl.exe';
-      this.logger.info('WSL 3 へのアップデート (wsl.exe --update) を試行します...');
-      execFile(wslExe, ['--update'], { timeout: 180000, windowsHide: true }, (err, stdout, stderr) => {
-        const output = `${stdout || ''}\n${stderr || ''}`.trim();
-        if (err) {
-          this.logger.warn(`wsl --update 完了せず: ${err.message}`);
-          resolve({
-            ok: false,
-            message: '管理者権限が必要な場合があります。管理者 PowerShell で「wsl --update」を実行してください。',
-            output: output.slice(-600),
-          });
-          return;
+      const ps5 = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+      const script = path.join(this.pluginDir, 'scripts', 'install-wsl3.ps1');
+      this.logger.info('WSL 3 の導入・更新を開始します...');
+      // ブラウザが応答を待てる時間（5分）より短くする。導入そのものは、待つのをやめても続く
+      safeExecFile(ps5, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { timeout: 280000, windowsHide: true }, (err) => {
+        let message = 'WSL 3 を使えるようになりました。';
+        if (err && err.killed) {
+          message = '導入に時間がかかっています。別の画面での作業が終わったら「再診断」を押してください。';
+        } else if (err && err.code === 2) {
+          message = 'WSL 3 を使うには Windows の再起動が必要です。再起動した後、もう一度わんコメを起動してください。';
+        } else if (err) {
+          message = 'WSL 3 を導入できませんでした。管理者の確認画面で「はい」を選んだか確認してください。';
         }
-        this.logger.info('wsl --update が完了しました。');
-        resolve({
-          ok: true,
-          message: 'WSL アップデートが完了しました。「再診断」を押して WSL 3 を確認してください。',
-          output: output.slice(-600),
-        });
+        this.logger[err ? 'warn' : 'info'](message);
+        resolve({ ok: !err, message, error: err ? message : undefined });
       });
     });
   }
@@ -158,8 +153,7 @@ class Wsl3SetupManager {
   }
 
   _resolvePwsh() {
-    const dirs = [path.join(process.env.ProgramFiles || 'C:\\Program Files', 'PowerShell', '7'), ...String(process.env.PATH || '').split(path.delimiter)];
-    return dirs.filter(Boolean).map((d) => path.join(d, 'pwsh.exe')).find((p) => fs.existsSync(p)) || '';
+    return findPwsh();
   }
 
   _runSetupScript(pwsh, job) {
@@ -246,7 +240,7 @@ class Wsl3SetupManager {
 
     const sacInfo = await this.sacDetector.detect({ imageName: resolveWsl3Image(s), force: true });
     if (!sacInfo.wsl3.available || !sacInfo.wsl3.wslcPath) {
-      throw new Error('WSL 3 (wslc.exe) が見つかりません。先に「WSL 3 へアップデート」または管理者 PowerShell で wsl --update を実行してください。');
+      throw new Error('WSL 3 (wslc.exe) が見つかりません。先に「WSL 3 を導入・更新」を実行してください。');
     }
 
     let extra = backendExtra;

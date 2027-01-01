@@ -389,7 +389,8 @@ class AudioPlayer {
 
     worker.stderr.on('data', (chunk) => {
       const msg = chunk.toString('utf8').trim();
-      if (msg) this.logger.warn(`[Player] ${msg}`);
+      // Windows PowerShell 5.1 は、エラーがなくても見出しだけを出す
+      if (msg && msg !== '#< CLIXML') this.logger.warn(`[Player] ${msg}`);
     });
 
     const onGone = () => {

@@ -1,0 +1,14 @@
+name: 要望
+description: 機能の追加や改善の提案
+labels: [enhancement]
+body:
+  - type: textarea
+    id: scene
+    attributes:
+      label: 困っている場面
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: あるとよい動作

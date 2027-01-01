@@ -166,7 +166,7 @@ if ($SelectedMode -eq 'ask') {
             Write-Host "既に推論環境がセットアップされています。" -ForegroundColor Green
             Write-Host "  [Enter] スキップ（プラグイン更新のみで完了）"
         }
-        Write-Host "  [1] WSL 3 コンテナを再ビルド（SAC完全対応）"
+        Write-Host "  [1] WSL 3 コンテナを再ビルド"
         Write-Host "  [2] Windows ネイティブ環境を再セットアップ"
         Write-Host "  [3] 両方セットアップ"
         $ans = (Read-Host "選択してください").Trim()
@@ -178,10 +178,12 @@ if ($SelectedMode -eq 'ask') {
             default { 'skip' }
         }
     } else {
-        $defaultChoice = if ($HasWsl3) { '1' } else { '2' }
+        # SAC が有効だと、ネイティブ環境の Python や speech.exe は Windows に止められる
+        $PreferWsl3 = $HasWsl3 -or $SacState -in @(1, 2)
+        $defaultChoice = if ($PreferWsl3) { '1' } else { '2' }
         Write-Host "推論環境（Irodori-TTS）の初回セットアップを行います：" -ForegroundColor Yellow
-        Write-Host "  [1] WSL 3 モード（SAC完全対応・Docker不要）$(if ($HasWsl3) { '【おすすめ】' } else { '※要WSL3' })"
-        Write-Host "  [2] Windows ネイティブ（dGPU CUDA + iGPU speech.cpp + ffmpeg）$(if (-not $HasWsl3) { '【おすすめ】' } else { '' })"
+        Write-Host "  [1] WSL 3 モード（SAC が有効でも使えます。Docker は不要です）$(if ($PreferWsl3) { '【おすすめ】' })$(if (-not $HasWsl3) { '※WSL 3 の導入から行います' })"
+        Write-Host "  [2] Windows ネイティブ（dGPU CUDA + iGPU speech.cpp + ffmpeg）$(if ($SacState -eq 1) { '※SAC が有効なため、動作しない可能性があります' } elseif (-not $PreferWsl3) { '【おすすめ】' })"
         Write-Host "  [3] 両方セットアップ"
         Write-Host "  [4] 後で行う（プラグイン登録のみ）"
         $ans = (Read-Host "選択してください [Enter=$defaultChoice]").Trim()
@@ -191,6 +193,39 @@ if ($SelectedMode -eq 'ask') {
             '2' { 'native' }
             '3' { 'both' }
             default { 'skip' }
+        }
+    }
+}
+
+if ($SacState -eq 1 -and $SetupMode -eq 'ask' -and $SelectedMode -in @('native', 'both')) {
+    Write-Host ""
+    Write-Host "Smart App Control が有効です。ネイティブ環境は、導入できても Windows に起動を止められる可能性があります。" -ForegroundColor Yellow
+    if ((Read-Host "ネイティブ環境も導入しますか？ [y/N]").Trim() -notmatch '^[yY]') {
+        $SelectedMode = if ($SelectedMode -eq 'both') { 'wsl3' } else { 'skip' }
+    }
+}
+
+# 読み上げに必要なものが揃わないまま終わるとき、最後に案内する内容
+$PendingMessage = ''
+
+if ($SelectedMode -in @('wsl3', 'both')) {
+    # 導入直後で再起動していない PC では、wslc.exe があっても動かない
+    if ($HasWsl3) {
+        & $WslcPath images *> $null
+        $HasWsl3 = $LASTEXITCODE -eq 0
+    }
+    if (-not $HasWsl3) {
+        Write-Host ""
+        Write-Host "WSL 3 を導入します。管理者の確認画面が出たら「はい」を選んでください（数分かかります）..." -ForegroundColor Cyan
+        & (Join-Path $PSScriptRoot 'install-wsl3.ps1')
+        $wslExit = $LASTEXITCODE
+        $HasWsl3 = $wslExit -eq 0
+        if ($HasWsl3) {
+            Write-Host "OK: WSL 3 の導入完了" -ForegroundColor Green
+        } elseif ($wslExit -eq 2) {
+            $PendingMessage = "WSL 3 を使うには Windows の再起動が必要です。再起動した後、もう一度 install-to-onecomme.bat を実行してください。"
+        } else {
+            $PendingMessage = "WSL 3 を導入できませんでした。もう一度 install-to-onecomme.bat を実行し、管理者の確認画面で「はい」を選んでください。"
         }
     }
 }
@@ -207,7 +242,7 @@ if ($SelectedMode -in @('wsl3', 'both') -and $HasWsl3 -and $Wsl3Device -eq 'ask'
         $defaultGpu = if ($SavedDevice -eq 'igpu' -or (-not $HasCuda -and (Test-ModernIntelIgpu))) { '2' } else { '1' }
         Write-Host ""
         Write-Host "WSL 3 で使う GPU を選んでください：" -ForegroundColor Yellow
-        Write-Host "  [1] 自動（$(if ($HasCuda) { 'NVIDIA GPU を使用・最速' } else { '対応する NVIDIA GPU が無いため CPU を使用' })）"
+        Write-Host "  [1] 自動（$(if ($HasCuda) { 'NVIDIA GPU を使用' } else { '対応する NVIDIA GPU が無いため CPU を使用' })）"
         Write-Host "  [2] Intel iGPU（ゲーム優先。ゲーム用 GPU を使いません）"
         $gpuAns = (Read-Host "選択してください [Enter=$defaultGpu]").Trim()
         if (-not $gpuAns) { $gpuAns = $defaultGpu }
@@ -217,11 +252,6 @@ if ($SelectedMode -in @('wsl3', 'both') -and $HasWsl3 -and $Wsl3Device -eq 'ask'
 
 function Invoke-Wsl3Setup {
     param([string]$TargetDir, [bool]$UseIgpu = $false)
-    if (-not (Test-Path -LiteralPath $WslcPath)) {
-        Write-Host "警告: WSL 3 (wslc.exe) が見つかりません。管理者 PowerShell で 'wsl --update' を実行後に再試行してください。" -ForegroundColor Yellow
-        return $false
-    }
-
     $extra = if ($UseIgpu) { 'igpu' } elseif ($HasCuda) { 'cu128' } else { 'cpu' }
     $variant = Get-Wsl3Variant -UseIgpu $UseIgpu
     $Wsl3ImageName = $variant.Image
@@ -233,7 +263,7 @@ function Invoke-Wsl3Setup {
 
     Write-Progress -Activity "WSL 3 自動セットアップ" -Status "コンテナイメージをビルド中（初回は数分かかります）..." -PercentComplete 35
     $dockerfile = Join-Path $TargetDir $variant.Dockerfile
-    & $WslcPath build -f $dockerfile -t $Wsl3ImageName --build-arg "IRODORI_TTS_BACKEND=$extra" --progress plain $TargetDir
+    & $WslcPath build -f $dockerfile -t $Wsl3ImageName --build-arg "IRODORI_TTS_BACKEND=$extra" --progress plain $TargetDir | Out-Host # 戻り値に出力を混ぜない
     $buildExit = $LASTEXITCODE
     Write-Progress -Activity "WSL 3 自動セットアップ" -Status "完了" -PercentComplete 100 -Completed
 
@@ -302,10 +332,9 @@ function Invoke-Wsl3Setup {
     return $true
 }
 
-if ($SelectedMode -eq 'wsl3' -or $SelectedMode -eq 'both') {
-    $ok = Invoke-Wsl3Setup -TargetDir $DestDir -UseIgpu $UseIgpu
-    if (-not $ok -and $SelectedMode -eq 'wsl3') {
-        Write-Host "※ 後から設定画面（http://127.0.0.1:18765/）でも再実行できます。" -ForegroundColor DarkGray
+if ($SelectedMode -in @('wsl3', 'both') -and $HasWsl3) {
+    if (-not (Invoke-Wsl3Setup -TargetDir $DestDir -UseIgpu $UseIgpu)) {
+        $PendingMessage = "WSL 3 のセットアップが終わっていません。上のエラーを確認し、もう一度実行してください（設定画面からも実行できます）。"
     }
 }
 
@@ -316,10 +345,19 @@ if ($SelectedMode -eq 'native' -or $SelectedMode -eq 'both') {
     & $DestSetupScript
 }
 
+if ($SelectedMode -eq 'skip' -and -not $Wsl3ImageBuilt -and -not $HasNative) {
+    $PendingMessage = "読み上げを使うには、もう一度 install-to-onecomme.bat を実行するか、設定画面（http://127.0.0.1:18765/）からセットアップしてください。"
+}
+
 Write-Host ""
+if ($PendingMessage) {
+    Write-Host "プラグインの登録は完了しましたが、読み上げの準備が残っています。" -ForegroundColor Yellow
+    Write-Host $PendingMessage -ForegroundColor Yellow
+    exit 0
+}
 Write-Host "======================================================" -ForegroundColor Green
 Write-Host "  すべて完了しました！" -ForegroundColor Green
-Write-Host "  1. わんコメを起動し、「…」→「連携」→「プラグイン」→「再読み込み」"
+Write-Host "  1. わんコメを起動し（起動中なら、終了してから起動し直し）、「…」→「連携」→「プラグイン」を開く"
 Write-Host "  2. 「Irodori ボイスクローン読み上げ」を ON にする"
 Write-Host "  3. 設定画面を開く: http://127.0.0.1:18765/"
 Write-Host "======================================================" -ForegroundColor Green

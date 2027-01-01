@@ -549,7 +549,7 @@ $('btn-wsl3-update').addEventListener('click', async () => {
   const startMs = Date.now();
   $('btn-wsl3-update').disabled = true;
   wrap.classList.remove('hidden');
-  $('wsl3-update-text').textContent = 'wsl --update を実行しています...';
+  $('wsl3-update-text').textContent = 'WSL 3 を導入・更新しています。管理者の確認画面が出たら「はい」を選んでください...';
   $('wsl3-update-elapsed').textContent = '00:00';
   const timer = setInterval(() => {
     $('wsl3-update-elapsed').textContent = formatElapsed(startMs);

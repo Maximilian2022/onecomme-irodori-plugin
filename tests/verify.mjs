@@ -10,7 +10,7 @@ import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { sanitizeVoiceId, parseTimeToSeconds, RingLogger } = require('../src/utils.js');
+const { sanitizeVoiceId, parseTimeToSeconds, RingLogger, findPwsh } = require('../src/utils.js');
 const { DEFAULT_CONFIG, ConfigManager, requiresServerRestart } = require('../src/config.js');
 const { classifyGpu, parseSpeechDevicesOutput, selectVulkanDevice } = require('../src/hardware-detector.js');
 const {
@@ -684,6 +684,40 @@ try {
     assert.equal((await offline.check()).available, false);
     fs.mkdirSync(path.join(dir, '.git'));
     await assert.rejects(up.apply(), /Git/);
+  });
+
+  await test('まっさらな PC: PowerShell 7 の検出と WSL 3 の導入', async () => {
+    const saved = { ProgramFiles: process.env.ProgramFiles, LOCALAPPDATA: process.env.LOCALAPPDATA, PATH: process.env.PATH };
+    const lstat = fs.lstatSync;
+    try {
+      const alias = path.join(tmpDir, 'local', 'Microsoft', 'WindowsApps', 'pwsh.exe');
+      Object.assign(process.env, { ProgramFiles: tmpDir, LOCALAPPDATA: path.join(tmpDir, 'local'), PATH: '' });
+      // MSIX 版の実体は existsSync では見えないため、lstat だけで判断する
+      fs.lstatSync = (p, ...rest) => { if (p === alias) return {}; if (String(p).endsWith('pwsh.exe')) throw new Error('ENOENT'); return lstat(p, ...rest); };
+      assert.equal(findPwsh(), alias);
+      fs.lstatSync = () => { throw new Error('ENOENT'); };
+      assert.equal(findPwsh(), '');
+    } finally {
+      fs.lstatSync = lstat;
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+
+    // Windows PowerShell 5.1 は BOM がないと日本語を読み違える
+    const script = fs.readFileSync(new URL('../scripts/install-wsl3.ps1', import.meta.url), 'utf8');
+    assert.equal(script.charCodeAt(0), 0xFEFF);
+    if (process.platform !== 'win32') return;
+    const dir = path.join(tmpDir, 'wsl3-install');
+    fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+    const mgr = new Wsl3SetupManager({ pluginDir: dir, configManager: null, sacDetector: null, logger: new RingLogger(20) });
+    for (const [code, ok, message] of [[0, true, /使えるように/], [1, false, /導入できません/], [2, false, /再起動/]]) {
+      fs.writeFileSync(path.join(dir, 'scripts', 'install-wsl3.ps1'), `exit ${code}`);
+      const result = await mgr.runWslUpdate();
+      assert.equal(result.ok, ok);
+      assert.match(result.message, message);
+    }
   });
 
   await test('venv の作り直し: 失敗したら元へ戻し、SAC有効時は実行しない', async () => {

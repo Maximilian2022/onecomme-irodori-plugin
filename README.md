@@ -1,105 +1,91 @@
-# onecom-irodori（わんコメ × Irodori-TTS ボイスクローン読み上げプラグイン）
+# わんコメ用 Irodori-TTS 読み上げプラグイン
 
-わんコメのコメント読み上げを **Irodori-TTS**（ボイスクローン対応）で行い、**自分の声** で読み上げられるプラグインです。  
-詳しくない配信者でも迷わず導入・操作できるように設計しています。
+[わんコメ（OneComme）](https://onecomme.com/)に届いた配信コメントを、登録した声で読み上げる Windows 用プラグインです。音声合成には、日本語のボイスクローンに対応した [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) を使います。合成は手元の PC で行い、コメントや声のデータを外部の音声合成サービスへ送りません。
 
-## 主な特徴
+[ダウンロード](https://github.com/Maximilian2022/onecomme-irodori-plugin/releases/latest) ・ [マニュアル](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/docs/MANUAL.md) ・ [困ったときは](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/docs/TROUBLESHOOTING.md) ・ [更新履歴](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/CHANGELOG.md)
 
-- **わんコメと完全自動連動**：わんコメを起動すると推論サーバーが自動で立ち上がり、終了すると自動で停止します。
-- **コメント受信 → 読み上げ開始 1秒以内を目標に最適化**：
-  - `Aratako/Irodori-TTS-v5-Small-MF`（MeanFlow 4ステップ蒸留）＋ `Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder`（軽量・高速デコーダー）をデフォルト採用
-  - iGPU / CPU では長いコメントを句読点で区切り、できた部分から読み始めて初動を短縮
-  - 起動時ウォームアップ推論、再生ワーカー事前起動、先読み並列合成、`.voice.gguf` 参照音声キャッシュ
-  - 設定画面ヘッダーと診断タブで **応答時間（ms）と1秒以内達成率** を確認可能
-- **Windows Smart App Control (SAC) 完全対策（WSL 3 モード搭載）**：
-  - Docker Desktop 不要・Microsoft 署名済みの **WSL 3 (`wslc.exe`)** で `Irodori-TTS-Server` と YouTube BGM 除去を Linux コンテナ内実行するため、**SAC を無効化せずに安全に動作**
-  - `.bat` / `.ps1` を一切使わず、**設定画面からワンクリックで WSL 3 自動セットアップ**（動くストライプ進捗バー・経過時間・ビルドログ付き）
-  - PC の SAC 状態（ON / 評価 / OFF）と `WinError 4551` 等のブロックを自動診断して案内
-- **dGPU / iGPU / CPU を選択可能**：
-  - **WSL 3 コンテナ（SAC完全対応・おすすめ）**：`wslc.exe` 経由で GPU パススルーまたは CPU 動作
-  - **dGPU（専用GPU）**：`Irodori-TTS-Server`（PyTorch CUDA）＋ **`Aratako/Irodori-TTS-v5-Small-MF`** ＋ **`Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder`**（デフォルト `cpu` 実行で省VRAM＆高速デコード）
-  - **iGPU（内蔵GPU）**：ゲーム＋OBS用の dGPU を使わずに合成します。SAC が ON の PC では WSL 3 の **Intel iGPU 版**（PyTorch XPU）、OFF の PC では `nyosegawa/speech.cpp`（Vulkan）で動作します。WSL 3 版は GPU 向けの初回コンパイルに10分ほどかかりますが、セットアップの中で済ませます
-  - **CPU のみ**：GPUを使わずに動作
-- **カンタン3通りの自分の声登録（GUI）**：
-  1. 音声ファイルのドラッグ＆ドロップ（WAV / MP3 / FLAC / M4A 等）
-  2. その場でマイク録音
-  3. YouTube URL から指定区間のみ取得
-  - **どの方法でも、AIでBGM・雑音を除去してから登録します**（CPU処理でGPU負荷ゼロ。ファイルと録音はチェックを外すと元の音声のまま登録）
-- **2つの連携モード**：
-  - **プラグイン完結モード（おすすめ）**：PCスピーカー再生、または OBS ブラウザソース（`http://127.0.0.1:18765/player.html`）で音声分離
-  - **わんコメ v9 標準 OpenAI TTS 連携モード**：Base URL `http://127.0.0.1:18765/v1` / Model `irodori-tts`
+![設定画面。使用する声の選択と、音声ファイル・マイク録音・YouTube からの声の登録](https://raw.githubusercontent.com/Maximilian2022/onecomme-irodori-plugin/main/docs/images/settings-voice.png)
 
----
+## できること
 
-## かんたん導入手順（初回のみ・1ステップ完結！）
+- **自分の声でコメントを読み上げる**：30秒ほどの音声から声を登録できます。登録の方法は、音声ファイル、マイク録音、YouTube の URL の3つです。
+- **登録する音声から BGM や雑音を減らす**：声の登録時に、CPU で音声を分離します。
+- **わんコメと一緒に起動・終了する**：音声合成サーバーを手で操作する必要はありません。
+- **使う GPU を選ぶ**：ゲームや配信に使う GPU を空けるため、Intel の内蔵 GPU や CPU で合成することもできます。
+- **OBS で読み上げ音声を分ける**：ブラウザソースとして追加すると、読み上げだけの音量を調整できます。
+- **Smart App Control を有効にしたまま使う**：WSL 3 のコンテナで動かす方式を用意しています。
 
-> **配布 ZIP のダウンロード**：[GitHub Releases 最新版](https://github.com/Maximilian2022/onecomme-irodori-plugin/releases/latest) から `onecomme-irodori-plugin-v*.zip` をダウンロードして展開してください。
->
-> **まっさらな Windows PC でもそのまま実行できます**：`install-to-onecomme.bat` は **PowerShell 7 (`pwsh`)** 前提で動作し、未導入の場合は `winget` または Microsoft 公式 MSI インストーラーから自動インストールします（`setup.ps1` では `uv` や `ffmpeg` も未導入時に自動導入します）。
+## 動作環境
 
-0. **Smart App Control (SAC) が有効なPCの場合**：ダウンロードした ZIP を**展開する前に**右クリック →「プロパティ」→ 全般タブ下部の**「許可する」にチェック** →「OK」を押してください。インターネットから入手した `.bat` は、許可しないと SAC に実行を止められます。
-1. **`install-to-onecomme.bat` をダブルクリック**するだけです！
-   - わんコメのプラグインフォルダへ実フォルダ配置したあと、PC の **SAC 状態・WSL 3 (`wslc.exe`)・ネイティブ環境を自動診断** し、そのままセットアップメニューが表示されます。
-   - **おすすめの選び方**：
-     - **`[1]` WSL 3 モード（SAC完全対応・Docker不要）**：SAC が ON でも安全に動作し、YouTube BGM除去もコンテナ内で動きます。
-     - **`[2]` Windows ネイティブ（SAC が OFF のPC向け）**：SAC が有効だと、未署名の `speech.exe` や Python 仮想環境がブロックされます。dGPU CUDA + iGPU `speech.cpp` + `ffmpeg` を配置先フォルダへ自動導入します。
-     - **`[3]` 両方セットアップ** / **`[4]` 後で行う（プラグイン登録のみ）**
-   - 読み上げモデル（約5GB）のダウンロードと初回コンパイルも、ここで済ませます。
-2. わんコメを起動し、**「…」→「連携」→「プラグイン」→「再読み込み」** で **「Irodori ボイスクローン読み上げ」** を **ON** にします。
-3. **http://127.0.0.1:18765/** を開いて、自分の声を登録・テスト読み上げします。
+| 項目 | 内容 |
+| --- | --- |
+| OS | Windows 11（64ビット） |
+| わんコメ | プラグインに対応した版 |
+| 空き容量 | WSL 3 を使う場合、約16GB（コンテナ約11GB、モデル約5GB）。ビルド中は、さらに空きが必要です |
+| GPU | 下の表をご覧ください。GPU がなくても CPU で動作しますが、読み上げ開始までの時間は長くなります |
 
-### 新しい版への更新
-
-起動時に新しい版が見つかると、設定画面に案内が出ます。**「今すぐ更新」を押してわんコメを再起動**すれば完了です（自動では適用しません。同じ画面から1つ前の版に戻せます）。
-
-手動で更新する場合は、わんコメを終了 → 新しい ZIP を展開（SAC が有効なら、展開前にプロパティで「許可する」）→ `install-to-onecomme.bat` を実行 → わんコメを起動、の順で更新できます。登録した声・設定・導入済みの環境は引き継がれます。WSL 3 コンテナイメージの作り直しが必要な更新では、その場で案内が出ます。
-
-※ 個別にセットアップだけやり直したい場合は、配置先フォルダ内の `setup.bat` または設定画面の「WSL 3 環境を自動セットアップ」からも再実行できます。
-
----
-
-## バックエンド・デバイスの選び方
-
-| 選択肢 | 使うエンジン | こんな人におすすめ |
+| GPU | Smart App Control が有効（WSL 3） | 無効（Windows ネイティブ） |
 | --- | --- | --- |
-| **WSL 3 コンテナ** | `wslc.exe`（Linux コンテナ） | **Windows SAC が ON** で安全に動かしたい・Docker Desktop を使いたくない |
-| **dGPU（専用GPU）** | `Irodori-TTS-Server`（CUDA） | 1秒以内の最速・最高品質重視（Fast-DecoderはCPU実行で省VRAM） |
-| **iGPU（内蔵GPU）** | SAC ON：WSL 3 の Intel iGPU 版 / SAC OFF：`speech.cpp`（Vulkan） | **重いゲーム＋OBS配信中**に dGPU を使いたくない |
-| **CPU のみ** | `speech.cpp` / `Irodori-TTS-Server` | GPUが無い環境・完全にGPUを空けたい環境 |
+| NVIDIA RTX 20 シリーズ以降、GTX 16 シリーズ | GPU（CUDA） | GPU（CUDA） |
+| NVIDIA GTX 10 シリーズ以前、AMD Radeon | Intel Core Ultra 世代の内蔵 GPU、なければ CPU | GPU（speech.cpp / Vulkan） |
+| Intel 内蔵 GPU のみ | Core Ultra 世代は GPU、それ以前は CPU | GPU（speech.cpp / Vulkan） |
 
-### 対応する GPU
+実機で動作を確認した GPU は、NVIDIA GeForce RTX 5090 と、Intel Core Ultra 9 285K の内蔵 GPU です。GTX 10 シリーズ以前と AMD は、実機では確認していません。
 
-「自動」では、使えない GPU を避けて次のように動作します。
+### 読み上げ開始までの時間
 
-| GPU | SAC ON（WSL 3） | SAC OFF（ネイティブ） |
-| --- | --- | --- |
-| NVIDIA RTX 20 シリーズ以降 / GTX 16 シリーズ | CUDA（最速） | CUDA（最速） |
-| NVIDIA GTX 10 シリーズ以前・AMD Radeon | Intel iGPU（Core Ultra 世代）があれば iGPU、無ければ CPU | `speech.cpp`（Vulkan） |
-| Intel 内蔵 GPU のみ | Core Ultra 世代は iGPU、それ以前は CPU | `speech.cpp`（Vulkan） |
+開発機（上記の GPU、WSL 3）で、短いコメントの合成にかかった時間の目安です。
 
-動作を確認した実機は NVIDIA RTX 5090 と Intel Core Ultra 9 285K の内蔵 GPU です。GTX 10 シリーズ以前と AMD は実機では未確認です。CPU では、コメントから読み上げまで1秒を超えることがあります。
+| GPU | 10字まで | 11〜20字 | 21〜30字 |
+| --- | --- | --- | --- |
+| RTX 5090 | 約0.3秒 | 約0.4秒 | 約0.6秒 |
+| Core Ultra 9 285K の内蔵 GPU | 約0.8秒 | 約1.0秒 | 約1.2秒 |
 
----
+内蔵 GPU や CPU では、長いコメントを句読点で区切り、できた部分から再生します。時間は PC の構成や、ゲーム・配信の負荷によって変わります。
 
-## 開発者・動作確認コマンド
+## 導入
 
-```powershell
-# 構文チェック
-npm run check
+1. [Releases](https://github.com/Maximilian2022/onecomme-irodori-plugin/releases/latest) から `onecomme-irodori-plugin-v*.zip` をダウンロードします。
+2. ZIP を右クリックして「プロパティ」を開き、「許可する」があればチェックを入れて「OK」を押します。その後、展開します。
+3. わんコメを終了し、`install-to-onecomme.bat` を実行します。画面の案内に沿って、動作方式と GPU を選びます。必要な PowerShell 7 と WSL 3 がなければ、ここで導入します。WSL 3 の導入では、管理者の確認画面が表示され、Windows の再起動が必要になることがあります。その場合は、再起動した後にもう一度実行してください。
+4. わんコメを起動し、「…」→「連携」→「プラグイン」で「Irodori ボイスクローン読み上げ」を ON にします。
+5. ブラウザで <http://127.0.0.1:18765/> を開き、声を登録して「テスト読み上げ」で確認します。
 
-# 自動検証テスト（モックTTSサーバー使用）
-npm test
+手順3では、コンテナのビルドとモデルのダウンロードを行います。回線や PC によって、数十分かかることがあります。声の登録や OBS の設定は、[マニュアル](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/docs/MANUAL.md)で説明しています。
 
-# わんコメ無しでスタンドアロン起動（UI確認用）
-npm start
-```
+### 更新
 
----
+新しい版があると、設定画面に案内が表示されます。「今すぐ更新」を押し、わんコメを再起動してください。登録した声と設定は引き継がれます。1つ前の版に戻すこともできます。
 
-## ご利用上の注意
+## 声の利用について
 
-- ボイスクローン（特に YouTube URL 抽出機能）は、**ご自身の声または本人の明示的な許可を得た音声のみ** に使用してください。
-- 各モデルのライセンスは Hugging Face のモデルカードをご確認ください。
-  - `Aratako/Irodori-TTS-v5-Small-MF`
-  - `Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder`
-  - `nyosegawa/speech.cpp`
+登録する声は、ご自身の声か、本人から許可を得た声に限ってください。YouTube から取得する場合も同じです。動画の利用条件や、配信サイトの規約もあわせてご確認ください。
+
+## 外部との通信
+
+コメントの内容と登録した声は、PC の外へ送信しません。次の場合に、外部のサイトへ接続します。
+
+- セットアップと更新：GitHub、Hugging Face、パッケージの配布元
+- わんコメの起動時：新しい版の確認（設定で停止できます）と、モデルの確認
+- YouTube からの声の登録：YouTube
+
+わんコメ側の「OpenAI TTS」連携を使う場合も、接続先はこの PC で動くプラグインです。
+
+## ドキュメント
+
+- [マニュアル](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/docs/MANUAL.md)：声の登録、OBS 連携、GPU の選び方、更新、削除
+- [困ったときは](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/docs/TROUBLESHOOTING.md)：症状ごとの確認手順
+- [開発に参加する](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/CONTRIBUTING.md)：構成、テスト、リリースの手順
+- [使用しているソフトウェアとモデル](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/docs/THIRD_PARTY.md)
+
+不具合の報告や要望は、[Issues](https://github.com/Maximilian2022/onecomme-irodori-plugin/issues) へお寄せください。
+
+## English summary
+
+A Windows plugin for [OneComme](https://onecomme.com/), a live-stream comment viewer. It reads chat comments aloud in a voice you register, using [Irodori-TTS](https://github.com/Aratako/Irodori-TTS), a Japanese text-to-speech model with voice cloning. Synthesis runs locally on an NVIDIA GPU, an Intel integrated GPU, or the CPU, and the audio can be added to OBS as a browser source. The interface and documentation are in Japanese.
+
+## ライセンス
+
+このリポジトリのコードは [MIT License](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/LICENSE) です。モデルと外部ソフトウェアには、それぞれのライセンスが適用されます。
+
+本プラグインは個人が開発したもので、わんコメおよび Irodori-TTS の公式の製品ではありません。

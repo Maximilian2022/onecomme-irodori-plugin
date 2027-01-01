@@ -191,25 +191,40 @@ class RingLogger {
 }
 
 /**
+ * PowerShell 7 の場所を探す。無ければ空文字
+ * winget が入れる MSIX 版の pwsh.exe は existsSync では見えない（EACCES）ため、lstat で確かめる
+ * @returns {string}
+ */
+function findPwsh() {
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const dirs = [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'PowerShell', '7'),
+    'C:\\Program Files\\PowerShell\\7',
+    localAppData && path.join(localAppData, 'Microsoft', 'PowerShell', '7'),
+    ...String(process.env.PATH || '').split(path.delimiter),
+    localAppData && path.join(localAppData, 'Microsoft', 'WindowsApps'),
+  ];
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const exe = path.join(dir, 'pwsh.exe');
+    try {
+      fs.lstatSync(exe);
+      return exe;
+    } catch {
+      // 次の候補へ
+    }
+  }
+  return '';
+}
+
+/**
  * PowerShell 実行ファイルを解決する（PowerShell 7 `pwsh.exe` を優先し、無ければ Windows PowerShell 5.1 へフォールバック）
  * @returns {string}
  */
 function resolvePowerShellExe() {
   if (process.platform !== 'win32') return 'pwsh';
-  const candidates = [
-    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'PowerShell', '7', 'pwsh.exe'),
-    'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
-    path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'PowerShell', '7', 'pwsh.exe'),
-  ];
-  for (const p of candidates) {
-    if (p && fs.existsSync(p)) return p;
-  }
-  const pathDirs = String(process.env.PATH || '').split(path.delimiter);
-  for (const dir of pathDirs) {
-    if (!dir) continue;
-    const exe = path.join(dir, 'pwsh.exe');
-    if (fs.existsSync(exe)) return exe;
-  }
+  const pwsh = findPwsh();
+  if (pwsh) return pwsh;
   const ps5 = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
   return fs.existsSync(ps5) ? ps5 : 'powershell.exe';
 }
@@ -233,6 +248,7 @@ module.exports = {
   safeUnlink,
   deepMerge,
   clampNumber,
+  findPwsh,
   resolvePowerShellExe,
   RingLogger,
 };
