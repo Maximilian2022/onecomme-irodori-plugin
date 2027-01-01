@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { safeExecFile } = require('./utils');
+const { containerRuntime, queryDockerInfo, resolveDockerPath } = require('./container-runtime');
 
 // Smart App Control (SAC) ブロックを示す代表的なエラーパターン
 const SAC_BLOCK_PATTERNS = [
@@ -194,9 +195,9 @@ function parseImageRevision(stdout) {
   }
 }
 
-function queryImageRevision(wslcPath, imageName) {
+function queryImageRevision(runtime, imageName) {
   return new Promise((resolve) => {
-    safeExecFile(wslcPath, ['image', 'inspect', imageName], { timeout: 8000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+    safeExecFile(runtime.command, runtime.args(['image', 'inspect', imageName]), { timeout: 8000, windowsHide: true, env: runtime.env, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout) => resolve(err ? null : parseImageRevision(stdout)));
   });
 }
@@ -233,7 +234,7 @@ function queryWslcStatus(wslcPath, imageName) {
         async (imgErr, imgOut) => {
           const imageBuilt = !imgErr && parseWslcImagesJson(imgOut, imageName);
           const requiredRevision = readRequiredImageRevision(imageName);
-          const imageRevision = imageBuilt ? await queryImageRevision(wslcPath, imageName) : null;
+          const imageRevision = imageBuilt ? await queryImageRevision(containerRuntime('wsl3', wslcPath), imageName) : null;
           resolve({
             available: true,
             wslcPath,
@@ -251,7 +252,25 @@ function queryWslcStatus(wslcPath, imageName) {
 }
 
 /**
- * Windows SAC 状態と WSL 3 (wslc.exe) 環境のキャッシュ付き診断クラス
+ * Docker Desktop の状態。使わない人の起動を遅らせないよう、選ばれているときだけ問い合わせる
+ */
+async function queryDockerStatus(dockerPath, imageName, query) {
+  const status = {
+    installed: Boolean(dockerPath), dockerPath, queried: false, running: false, wsl2: false, version: '',
+    imageName, imageBuilt: false, imageRevision: null, imageOutdated: false,
+  };
+  if (!dockerPath || !query) return status;
+  Object.assign(status, { queried: true }, await queryDockerInfo(dockerPath));
+  if (!status.running) return status;
+  status.imageRevision = await queryImageRevision(containerRuntime('docker', dockerPath), imageName);
+  status.imageBuilt = status.imageRevision !== null;
+  const required = readRequiredImageRevision(imageName);
+  status.imageOutdated = status.imageBuilt && required !== null && status.imageRevision < required;
+  return status;
+}
+
+/**
+ * Windows SAC 状態と、WSL 3 (wslc.exe)・Docker Desktop 環境のキャッシュ付き診断クラス
  */
 class SacDetector {
   constructor() {
@@ -267,21 +286,23 @@ class SacDetector {
     return resolveWslcPath();
   }
 
-  async detect({ imageName = 'onecom-irodori:latest', force = false } = {}) {
+  async detect({ imageName = 'onecom-irodori:latest', docker = false, force = false } = {}) {
     const ttlMs = 30 * 1000;
-    if (!force && this._cache && this._cache.wsl3.imageName === imageName && Date.now() - this._cachedAt < ttlMs) {
+    if (!force && this._cache && this._cache.wsl3.imageName === imageName && (!docker || this._cache.docker.queried || !this._cache.docker.installed) && Date.now() - this._cachedAt < ttlMs) {
       return this._cache;
     }
 
     const wslcPath = resolveWslcPath();
-    const [sac, wsl3] = await Promise.all([
+    const [sac, wsl3, dockerStatus] = await Promise.all([
       querySacState(),
       queryWslcStatus(wslcPath, imageName),
+      queryDockerStatus(resolveDockerPath(), imageName, docker),
     ]);
 
     const result = {
       sac,
       wsl3,
+      docker: dockerStatus,
       recommendWsl3: sac.state === 'on' || sac.state === 'evaluation',
       detectedAt: new Date().toISOString(),
     };

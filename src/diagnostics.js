@@ -114,7 +114,7 @@ async function buildDiagnosticsReport({
       return status;
     }],
     ['GPU', () => (hardwareDetector ? hardwareDetector.getCached() || hardwareDetector.detectHardware() : null)],
-    ['Smart App Control と WSL 3', () => (sacDetector ? sacDetector.getCached() || sacDetector.detect() : null)],
+    ['Smart App Control とコンテナ環境', () => (sacDetector ? sacDetector.getCached() || sacDetector.detect() : null)],
     ['セットアップ（直近）', () => (wsl3SetupManager ? wsl3SetupManager.getLatestJob() : null)],
     ['読み上げ', () => ({
       queue: audioPlayer.getQueueInfo(),

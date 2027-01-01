@@ -287,6 +287,7 @@ class WebServer {
       const cfg = this.configManager.get();
       const info = await this.sacDetector.detect({
         imageName: resolveWsl3Image(cfg.server),
+        docker: cfg.server.backend === 'docker',
         force,
       });
       return this._sendJson(res, 200, info);
@@ -300,6 +301,7 @@ class WebServer {
       const body = await this._readJson(req);
       try {
         const job = await this.wsl3SetupManager.startSetup({
+          target: body.target === 'docker' ? 'docker' : 'wsl3',
           backendExtra: body.backendExtra || 'auto',
           autoSwitch: body.autoSwitch !== false,
           ...this._modelPrepareHooks(),
@@ -361,7 +363,7 @@ class WebServer {
         const sm = this.serverManager;
         let wasRunning = false;
         const job = rebuildTarget === 'container'
-          ? await this.wsl3SetupManager.startSetup({ noCache: true, ...this._modelPrepareHooks() })
+          ? await this.wsl3SetupManager.startSetup({ target: this.configManager.get().server.backend === 'docker' ? 'docker' : 'wsl3', noCache: true, ...this._modelPrepareHooks() })
           : await this.wsl3SetupManager.startVenvRebuild({
             beforeStart: async () => {
               wasRunning = sm.activeBackend === 'irodori-server' && ['ready', 'starting'].includes(sm.state);
@@ -386,7 +388,7 @@ class WebServer {
         ? (this.hardwareDetector.getCached() || await this.hardwareDetector.detectHardware({ speechExePath: this.serverManager.getSpeechExePath() }))
         : null;
       const sac = this.sacDetector
-        ? (this.sacDetector.getCached() || await this.sacDetector.detect({ imageName: resolveWsl3Image(cfg.server) }))
+        ? (this.sacDetector.getCached() || await this.sacDetector.detect({ imageName: resolveWsl3Image(cfg.server), docker: cfg.server.backend === 'docker' }))
         : null;
       return this._sendJson(res, 200, {
         server: this.serverManager.getStatus(),

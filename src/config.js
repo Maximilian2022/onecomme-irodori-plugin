@@ -25,7 +25,8 @@ const DEFAULT_CONFIG = {
   warmupOnStart: true,
   openUiOnStart: false, // わんコメの起動時に設定画面を開く
   firstGuideShown: false, // 声の未登録・未セットアップで、設定画面を自動で開いたか（1回だけ）
-  checkUpdates: true, // 起動時に GitHub で新しい版を確認する（適用は設定画面のボタンで行う）
+  checkUpdates: true, // 起動時に GitHub で新しい版を確認する
+  autoUpdate: false, // 新しい版があれば、わんコメの起動時に自動で適用する（checkUpdates が ON のときだけ）
   latencyTargetMs: 1000,
   voice: '',
   stylePreset: 'natural',
@@ -46,7 +47,7 @@ const DEFAULT_CONFIG = {
   voiceRules: normalizeVoiceRules(null), // コメントの種類や人ごとの声と話し方
   skipEmptyOrUrlOnly: true,
   server: {
-    backend: 'auto', // 'auto' | 'wsl3' | 'irodori-server' | 'speech-cpp'
+    backend: 'auto', // 'auto' | 'wsl3' | 'docker' | 'irodori-server' | 'speech-cpp'
     computeDevice: 'auto', // 'auto' | 'dgpu' | 'igpu' | 'cpu'
     preferredDeviceName: '',
     hfCheckpoint: DEFAULT_CHECKPOINT,
@@ -305,6 +306,7 @@ function normalizeConfig(raw) {
   merged.numSteps = Math.round(clampNumber(merged.numSteps, 0, 100, 0));
   merged.chunkingEnabled = Boolean(merged.chunkingEnabled);
   merged.checkUpdates = merged.checkUpdates !== false;
+  merged.autoUpdate = merged.autoUpdate === true;
   merged.openUiOnStart = Boolean(merged.openUiOnStart);
   merged.firstGuideShown = Boolean(merged.firstGuideShown);
   merged.splitPlayback = merged.splitPlayback !== false;
@@ -317,7 +319,7 @@ function normalizeConfig(raw) {
   merged.skipEmptyOrUrlOnly = Boolean(merged.skipEmptyOrUrlOnly);
 
   const s = merged.server || {};
-  s.backend = ['auto', 'wsl3', 'irodori-server', 'speech-cpp'].includes(s.backend) ? s.backend : 'auto';
+  s.backend = ['auto', 'wsl3', 'docker', 'irodori-server', 'speech-cpp'].includes(s.backend) ? s.backend : 'auto';
   s.computeDevice = ['auto', 'dgpu', 'igpu', 'cpu'].includes(s.computeDevice)
     ? s.computeDevice
     : 'auto';
@@ -354,7 +356,7 @@ function normalizeConfig(raw) {
  * 設定の永続化マネージャ（わんコメ store / スタンドアロン state.json 両対応）
  */
 /**
- * 使用する WSL 3 イメージ名。iGPU（Intel XPU）版は PyTorch が別物なので ':igpu' タグに分ける
+ * 使用するコンテナイメージ名（WSL 3・Docker Desktop 共通）。iGPU（Intel XPU）版は PyTorch が別物なので ':igpu' タグに分ける
  */
 function resolveWsl3Image(server = {}) {
   const image = server.wsl3Image || 'onecom-irodori:latest';

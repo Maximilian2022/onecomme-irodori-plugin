@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { sanitizeVoiceId, parseTimeToSeconds, ensureDir } = require('./utils');
 const { detectSacBlockError, resolveWslcPath } = require('./sac-detector');
+const { containerRuntime, isContainerBackend } = require('./container-runtime');
 
 const YOUTUBE_URL_PATTERN = /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com\/(watch\?|live\/|shorts\/)|youtu\.be\/)[\w\-?=&.%#]+$/i;
 
@@ -43,7 +44,7 @@ class YoutubeExtractor {
   }
 
   /**
-   * 実行コマンド（ネイティブ Python / WSL 3 コンテナ）を構築する
+   * 実行コマンド（ネイティブ Python / WSL 3・Docker Desktop のコンテナ）を構築する
    */
   buildExtractCommand({ url = '', inputFile = '', safeVoiceId, startSec, duration, maxClip, removeBgm, sacInfo = null }) {
     const cfg = this.configManager.get();
@@ -55,9 +56,11 @@ class YoutubeExtractor {
     const useWsl3 =
       wsl3Ready &&
       (s.backend === 'wsl3' || sac?.sac?.state === 'on' || !pyInfo.isVenv);
+    const runtime = s.backend === 'docker' && sac?.docker?.imageBuilt
+      ? containerRuntime('docker', sac.docker.dockerPath)
+      : useWsl3 ? containerRuntime('wsl3', sac?.wsl3?.wslcPath || resolveWslcPath()) : null;
 
-    if (useWsl3) {
-      const wslcExe = sac?.wsl3?.wslcPath || resolveWslcPath();
+    if (runtime) {
       const imageName = resolveWsl3Image(s);
       const args = [
         'run', '--rm',
@@ -78,9 +81,10 @@ class YoutubeExtractor {
       ];
       if (removeBgm) args.push('--remove-bgm');
       return {
-        mode: 'wsl3',
-        command: wslcExe,
-        args,
+        mode: runtime.kind,
+        command: runtime.command,
+        args: runtime.args(args),
+        env: runtime.env,
       };
     }
 
@@ -104,10 +108,11 @@ class YoutubeExtractor {
   }
 
   /**
-   * 抽出・雑音除去の環境（WSL 3 イメージ / 専用 venv）が使えるか
+   * 抽出・雑音除去の環境（コンテナイメージ / 専用 venv）が使えるか
    */
   canExtract() {
-    return Boolean(this.sacDetector?.getCached()?.wsl3?.imageBuilt) || this.resolvePython().isVenv;
+    const sac = this.sacDetector?.getCached();
+    return Boolean(sac?.wsl3?.imageBuilt || sac?.docker?.imageBuilt) || this.resolvePython().isVenv;
   }
 
   getJob(jobId) {
@@ -170,8 +175,8 @@ class YoutubeExtractor {
       mode: launch.mode,
       percent: 5,
       step: 'init',
-      message: launch.mode === 'wsl3'
-        ? 'WSL 3 コンテナ内で音声の処理を準備中（SAC安全）...'
+      message: isContainerBackend(launch.mode)
+        ? 'コンテナ内で音声の処理を準備中...'
         : '音声の処理を準備しています...',
       warning: '',
       error: '',
@@ -189,7 +194,7 @@ class YoutubeExtractor {
     try {
       child = spawn(launch.command, launch.args, {
         cwd: this.pluginDir,
-        env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
+        env: { ...(launch.env || process.env), PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });

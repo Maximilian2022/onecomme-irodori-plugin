@@ -368,7 +368,7 @@
       <section class="tab-panel" id="tab-performance">
         <div class="card sac-card">
           <div class="card-head">
-            <h2>🛡️ Windows SAC 対策 & WSL 3（wslc.exe）自動セットアップ</h2>
+            <h2>🛡️ コンテナ環境の自動セットアップ（WSL 3 / Docker Desktop）</h2>
             <button class="btn btn-sm" id="btn-refresh-sac">🔄 再診断</button>
           </div>
           <div id="sac-grid" class="hw-grid"></div>
@@ -383,8 +383,12 @@
               <option value="cpu">CPU のみ版</option>
             </select>
             <button class="btn btn-primary" id="btn-wsl3-setup">🚀 WSL 3 環境を自動セットアップ（SAC安全）</button>
+            <button class="btn hidden" id="btn-docker-setup">🐳 Docker Desktop 環境を自動セットアップ</button>
             <button class="btn" id="btn-wsl3-update">⬆ WSL 3 を導入・更新</button>
           </div>
+          <p id="docker-hint" class="muted small hidden" style="margin-top:10px;">
+            Docker Desktop は、WSL 2 で動かしている場合に使えます。GPU は NVIDIA だけに対応します。イメージとモデルは WSL 3 とは別に保存するため、両方を用意すると、その分の空き容量が必要です。
+          </p>
           <div id="wsl3-update-progress" class="hidden" style="margin-top:10px;">
             <div class="progress-head">
               <span style="display:flex;align-items:center;gap:6px;">
@@ -471,6 +475,7 @@
               <select id="cfg-backend">
                 <option value="auto">自動（SAC有効＆WSL3構築済みならWSL3を自動選択）</option>
                 <option value="wsl3">WSL 3 コンテナ（wslc.exe・SAC完全対応・Docker不要）</option>
+                <option value="docker" hidden>Docker Desktop コンテナ（WSL 2・NVIDIA GPU / CPU）</option>
                 <option value="irodori-server">Irodori-TTS-Server（Windows PyTorch CUDA / Fast-Decoder）</option>
                 <option value="speech-cpp">speech.cpp（Vulkan iGPU / dGPU / CPU 超軽量）</option>
               </select>
@@ -569,8 +574,14 @@
           </div>
           <label class="checkbox-row">
             <input type="checkbox" id="cfg-check-updates" />
-            <span>起動時に GitHub で新しい版を確認する（自動では適用しません）</span>
+            <span>起動時に GitHub で新しい版を確認する</span>
           </label>
+          <div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-auto-update" />
+              <span>新しい版があれば、わんコメの起動時に自動で更新する<br><span class="muted small">読み上げを始める前に入れ替えます。起動できなかった版や、自分で前に戻した版は、自動では入れ直しません。</span></span>
+            </label>
+          </div>
           <hr />
           <p class="muted small">読み上げ環境が壊れたときは、作り直しで直ることがあります。登録した声・設定・ダウンロード済みのモデルは残ります。</p>
           <div class="actions-row" style="flex-wrap:wrap;">

@@ -114,7 +114,7 @@ function readZip(zip) {
 
 /**
  * GitHub Releases を確認し、ユーザーの操作でプラグイン本体だけを入れ替えるクラス。
- * 自動では適用しない。1つ前の版は runtime/update/rollback に残す
+ * 利用者が許可した場合だけ、起動時に自動で適用する。1つ前の版は runtime/update/rollback に残す
  */
 class Updater {
   constructor({ pluginDir, logger, fetchImpl = fetch }) {
@@ -123,6 +123,7 @@ class Updater {
     this.fetch = fetchImpl;
     this.workDir = path.join(pluginDir, 'runtime', 'update');
     this.previousDir = path.join(this.workDir, 'rollback');
+    this.skipFile = path.join(this.workDir, 'skip-version.txt');
     this.runningVersion = this._readVersion(pluginDir);
     this.latest = null;
     this.checkedAt = null;
@@ -200,6 +201,30 @@ class Updater {
     return this.getStatus();
   }
 
+  /** 前の版へ戻したときに使っていた版。自動では入れ直さない */
+  _skippedVersion() {
+    try {
+      return fs.readFileSync(this.skipFile, 'utf8').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * 起動時の自動更新。新しい版があれば入れ替える
+   * @param {number} [waitMs] 確認を待つ時間。回線が遅いときに、読み上げの開始を待たせないため
+   * @returns {Promise<boolean>} 入れ替えたら true
+   */
+  async applyOnStartup(waitMs = 5000) {
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, waitMs, null); });
+    const status = await Promise.race([this.check(), timeout]);
+    clearTimeout(timer);
+    if (!status || !status.available || status.latest === this._skippedVersion()) return false;
+    await this.apply();
+    return true;
+  }
+
   /** 最新版を取得・照合し、本体を入れ替える。読み直しは呼び出し側で行う */
   apply() {
     return this._exclusive(async () => {
@@ -245,6 +270,7 @@ class Updater {
     return this._exclusive(async () => {
       const version = this._readVersion(this.previousDir);
       if (!version) throw new Error('戻せる版がありません。');
+      const replaced = this._readVersion(this.pluginDir);
       const staging = path.join(this.workDir, 'staging');
       fs.rmSync(staging, { recursive: true, force: true });
       fs.renameSync(this.previousDir, staging);
@@ -254,6 +280,7 @@ class Updater {
         if (!fs.existsSync(this.previousDir)) fs.renameSync(staging, this.previousDir);
         throw err;
       }
+      fs.writeFileSync(this.skipFile, replaced);
       this.logger.info(`プラグインを ${version} に入れ替えました。`);
     });
   }

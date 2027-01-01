@@ -26,6 +26,7 @@ npm start       # わんコメを使わずに起動し、設定画面を確認
 | `src/tts-client.js` | 合成の依頼と、声のファイルの管理 |
 | `src/web-server.js`、`ui/` | 設定画面と API |
 | `src/hardware-detector.js`、`src/sac-detector.js` | GPU と Smart App Control、WSL 3 の検出 |
+| `src/container-runtime.js` | WSL 3 と Docker Desktop のコマンドの違いを吸収する部分 |
 | `src/wsl3-setup.js`、`docker/` | コンテナのビルドとモデルの準備 |
 | `src/youtube-extractor.js`、`scripts/yt_voice_extract.py` | 声の取得と雑音の除去 |
 | `src/updater.js` | 更新と、前の版への復元 |

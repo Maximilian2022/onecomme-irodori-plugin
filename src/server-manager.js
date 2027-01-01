@@ -8,6 +8,7 @@ const { ensureDir, safeUnlink, privateText } = require('./utils');
 const { ruleVoices } = require('./voice-rules');
 const { selectVulkanDevice } = require('./hardware-detector');
 const { detectSacBlockError, detectSacExitCode, resolveWslcPath } = require('./sac-detector');
+const { containerRuntime, isContainerBackend, startDockerDesktop } = require('./container-runtime');
 const { isFixedStepModel, isPddCheckpoint, resolveModelSetup, resolveWsl3Image, WSL3_BGM_MODEL_DIR } = require('./config');
 const { isCudaGpu } = require('./hardware-detector');
 
@@ -21,7 +22,7 @@ const VOICE_AUDIO_EXTS = new Set(['.flac', '.mp3', '.m4a', '.ogg', '.opus', '.aa
 const MAX_PREPARED_VOICES = 10;
 
 /**
- * Irodori-TTS 推論バックエンド（WSL 3 / Irodori-TTS-Server / speech.cpp）の
+ * Irodori-TTS 推論バックエンド（WSL 3 / Docker Desktop / Irodori-TTS-Server / speech.cpp）の
  * ライフサイクル・自動起動・確実な自動停止・起動進捗・ウォームアップ・SAC検知を管理するクラス
  */
 class ServerManager extends EventEmitter {
@@ -56,8 +57,9 @@ class ServerManager extends EventEmitter {
     this.process = null;
     this.pid = null;
     this.startedAt = null;
-    this.activeBackend = 'irodori-server'; // 'wsl3' | 'irodori-server' | 'speech-cpp'
+    this.activeBackend = 'irodori-server'; // 'wsl3' | 'docker' | 'irodori-server' | 'speech-cpp'
     this.activeContainerName = '';
+    this.activeRuntime = null; // コンテナを操作するコマンド
     this.effectiveDevice = 'dgpu';
     this.deviceReason = '';
     this.fallbackUsed = false;
@@ -160,6 +162,8 @@ class ServerManager extends EventEmitter {
     const extractorVenvExists = fs.existsSync(extractorPython);
     const wsl3Available = sacCached ? Boolean(sacCached.wsl3.available) : Boolean(resolveWslcPath());
     const wsl3ImageBuilt = sacCached ? Boolean(sacCached.wsl3.imageBuilt) : false;
+    const dockerInstalled = Boolean(sacCached?.docker?.installed);
+    const dockerImageBuilt = Boolean(sacCached?.docker?.imageBuilt);
 
     return {
       serverDir,
@@ -171,8 +175,11 @@ class ServerManager extends EventEmitter {
       extractorVenvExists,
       wsl3Available,
       wsl3ImageBuilt,
+      dockerInstalled,
+      dockerImageBuilt,
       readyToLaunch: Boolean(
         wsl3ImageBuilt ||
+        dockerImageBuilt ||
         this.resolveIrodoriLaunch(cfg) ||
         speechCppInstalled
       ),
@@ -232,14 +239,14 @@ class ServerManager extends EventEmitter {
   }
 
   /**
-   * WSL 3 (`wslc.exe`) 用の `run` 引数配列を構築する
+   * WSL 3 (`wslc.exe`) と Docker Desktop で共通の `run` 引数配列を構築する
    * @param {boolean} [prepare] true なら、本番と同じ設定でモデルの事前準備だけを行う引数にする
    */
   buildWsl3RunArgs(cfg = this.configManager.get(), hw = null, useGpu = true, prepare = false) {
     const s = cfg.server || {};
     const containerName = s.wsl3ContainerName || 'onecom-irodori-tts';
     const imageName = resolveWsl3Image(s);
-    const useIgpu = useGpu && s.computeDevice === 'igpu';
+    const useIgpu = useGpu && s.computeDevice === 'igpu' && s.backend !== 'docker';
     const hfVolume = s.wsl3HfVolume || 'onecom-irodori-hf';
     const host = cfg.ttsHost || '127.0.0.1';
     const port = cfg.ttsPort || 18088;
@@ -351,6 +358,48 @@ class ServerManager extends EventEmitter {
     return args;
   }
 
+  /** Docker Desktop で動かすときの実行内容。GPU は、WSL 2 で動く Docker Desktop の NVIDIA GPU だけを使える */
+  _dockerPlan(cfg, hardware, { docker, hasCuda, unsupportedDgpu }) {
+    const s = cfg.server;
+    const wantsIgpu = s.computeDevice === 'igpu';
+    const useGpu = s.wsl3UseGpu === 'always' || (s.wsl3UseGpu !== 'never' && s.computeDevice !== 'cpu' && !wantsIgpu && hasCuda);
+    const plan = {
+      activeBackend: 'docker',
+      effectiveDevice: useGpu ? 'dgpu' : 'cpu',
+      fallbackUsed: wantsIgpu,
+      containerName: s.wsl3ContainerName || 'onecom-irodori-tts',
+      command: null,
+      args: [],
+      cwd: this.pluginDir,
+      env: process.env,
+    };
+    const problem = !docker.installed
+      ? 'Docker Desktop が見つかりません。導入するか、ほかの推論バックエンドを選んでください。'
+      : !docker.running
+        ? 'Docker Desktop を起動できませんでした。Docker Desktop の画面で状態を確認し、もう一度「起動」を押してください。'
+        : !docker.wsl2
+          ? 'Docker Desktop が WSL 2 以外で動いています。Docker Desktop の設定の「Virtual Machine Manager」で WSL 2 を選んでください。'
+          : !docker.imageBuilt
+            ? 'Docker Desktop のイメージがまだありません。「省負荷・GPU」タブの「Docker Desktop 環境を自動セットアップ」を実行してください。'
+            : '';
+    if (problem) return { ...plan, fallbackUsed: false, deviceReason: problem };
+
+    const runtime = containerRuntime('docker', docker.dockerPath);
+    return {
+      ...plan,
+      deviceReason: wantsIgpu
+        ? 'Docker Desktop では内蔵 GPU を使えないため、CPU で起動します。内蔵 GPU を使うには、WSL 3 を選んでください。'
+        : !useGpu && unsupportedDgpu && s.computeDevice !== 'cpu'
+          ? `${unsupportedDgpu} は CUDA 版に対応していないため、Docker Desktop のコンテナを CPU で起動します。`
+          : `Docker Desktop のコンテナ (${useGpu ? 'NVIDIA GPU' : 'CPU'}) で起動します。`,
+      command: runtime.command,
+      runtime,
+      args: runtime.args(this.buildWsl3RunArgs(cfg, hardware, useGpu)),
+      modelSetup: this._modelSetup(cfg, hardware, { useGpu }),
+      env: runtime.env,
+    };
+  }
+
   resolveExecutionPlan(cfg = this.configManager.get(), hw = null, installOverride = null, sacOverride = null) {
     const s = cfg.server || {};
     const requestedBackend = s.backend || 'auto';
@@ -367,6 +416,10 @@ class ServerManager extends EventEmitter {
     // AMD や GTX 10 シリーズ以前。CUDA 版は動かないため、speech.cpp (Vulkan) か CPU を使う
     const unsupportedDgpu = hasDgpu && !hasCuda ? hardware.dgpus[0].name : '';
     const hasIgpu = Array.isArray(hardware.igpus) && hardware.igpus.length > 0;
+
+    if (requestedBackend === 'docker') {
+      return this._dockerPlan(cfg, hardware, { docker: sacInfo.docker || {}, hasCuda, unsupportedDgpu });
+    }
 
     // WSL 3 コンテナモード判定（明示指定、または SAC ON + イメージ構築済みで自動優先）
     const autoPreferWsl3 =
@@ -413,6 +466,7 @@ class ServerManager extends EventEmitter {
           ? `Windows SAC が有効なため、WSL 3 コンテナ (${useGpu ? gpuLabel : 'CPU'}) を自動選択しました。`
           : `WSL 3 コンテナ (wslc.exe / ${useGpu ? gpuLabel : 'CPU'}・SAC完全対応) で起動します。`,
         command: wslcPath,
+        runtime: containerRuntime('wsl3', wslcPath),
         args: this.buildWsl3RunArgs(cfg, hardware, useGpu),
         modelSetup: this._modelSetup(cfg, hardware, { useGpu, igpu: effectiveDevice === 'igpu' }),
         cwd: this.pluginDir,
@@ -623,27 +677,35 @@ class ServerManager extends EventEmitter {
     }
   }
 
-  async _stopWsl3Container(containerName) {
+  /** 止めるコンテナを操作するコマンド */
+  _containerRuntime() {
+    if (this.activeRuntime) return this.activeRuntime;
     const wslcPath = resolveWslcPath();
-    if (!wslcPath || !containerName) return;
-    const run = (args, timeout) => new Promise((resolve) => {
-      // 既に停止済みの場合は失敗するが、そのまま次へ進む
-      execFile(wslcPath, args, { windowsHide: true, timeout }, () => resolve());
-    });
-    await run(['stop', '-t', '5', containerName], 10000);
-    await run(['remove', '-f', containerName], 8000);
+    return wslcPath ? containerRuntime('wsl3', wslcPath) : null;
   }
 
-  _stopWsl3ContainerSync(containerName) {
-    const wslcPath = resolveWslcPath();
-    if (!wslcPath || !containerName) return;
+  async _stopContainer(containerName) {
+    const runtime = this._containerRuntime();
+    if (!runtime || !containerName) return;
+    const run = (args, timeout) => new Promise((resolve) => {
+      // 既に停止済みの場合は失敗するが、そのまま次へ進む
+      execFile(runtime.command, runtime.args(args), { windowsHide: true, timeout, env: runtime.env }, () => resolve());
+    });
+    await run(['stop', '-t', '5', containerName], 10000);
+    await run(['container', 'rm', '-f', containerName], 8000);
+  }
+
+  _stopContainerSync(containerName) {
+    const runtime = this._containerRuntime();
+    if (!runtime || !containerName) return;
+    const options = { stdio: 'ignore', windowsHide: true, env: runtime.env };
     try {
-      execFileSync(wslcPath, ['stop', '-t', '5', containerName], { stdio: 'ignore', windowsHide: true, timeout: 10000 });
+      execFileSync(runtime.command, runtime.args(['stop', '-t', '5', containerName]), { ...options, timeout: 10000 });
     } catch {
       // 既に停止済み
     }
     try {
-      execFileSync(wslcPath, ['remove', '-f', containerName], { stdio: 'ignore', windowsHide: true, timeout: 8000 });
+      execFileSync(runtime.command, runtime.args(['container', 'rm', '-f', containerName]), { ...options, timeout: 8000 });
     } catch {
       // 無視
     }
@@ -794,27 +856,43 @@ class ServerManager extends EventEmitter {
     ensureDir(this.runtimeDir);
     ensureDir(this.voicesDir);
 
-    const [hw, sacInfo] = await Promise.all([
+    const useDocker = cfg.server?.backend === 'docker';
+    const detectOptions = { imageName: resolveWsl3Image(cfg.server), docker: useDocker };
+    let [hw, sacInfo] = await Promise.all([
       this.hardwareDetector
-        // WSL 3 では speech.exe を使わないため、SAC に止められるだけの確認をしない
+        // コンテナでは speech.exe を使わないため、SAC に止められるだけの確認をしない
         ? this.hardwareDetector.detectHardware({
-          speechExePath: cfg.server?.backend === 'wsl3' ? '' : this.getSpeechExePath(cfg),
+          speechExePath: isContainerBackend(cfg.server?.backend) ? '' : this.getSpeechExePath(cfg),
         })
         : Promise.resolve(null),
       this.sacDetector
-        ? this.sacDetector.detect({ imageName: resolveWsl3Image(cfg.server) })
+        // Docker Desktop は途中で終了されることがあるため、前回の結果を使わない
+        ? this.sacDetector.detect({ ...detectOptions, force: useDocker })
         : Promise.resolve(null),
     ]);
 
     if (stopCount !== this._stopCount) return this.getStatus();
 
+    if (useDocker && sacInfo?.docker?.installed && !sacInfo.docker.running) {
+      this.logger.info('Docker Desktop を起動します...');
+      this.activeBackend = 'docker';
+      this.bootPhase = 'starting';
+      this.lastLogLine = 'Docker Desktop の起動を待っています...';
+      this._setState('starting');
+      await startDockerDesktop(sacInfo.docker.dockerPath, { isCancelled: () => stopCount !== this._stopCount });
+      if (stopCount !== this._stopCount) return this.getStatus();
+      sacInfo = await this.sacDetector.detect({ ...detectOptions, force: true });
+      if (stopCount !== this._stopCount) return this.getStatus();
+    }
+
     const plan = this.resolveExecutionPlan(cfg, hw, null, sacInfo);
-    if (plan.activeBackend === 'wsl3' && sacInfo?.wsl3?.imageOutdated) {
-      this.logger.warn('WSL 3 コンテナイメージが古い版です。設定画面の「WSL 3 環境を自動セットアップ」で作り直してください。');
+    if (isContainerBackend(plan.activeBackend) && sacInfo?.[plan.activeBackend]?.imageOutdated) {
+      this.logger.warn('コンテナイメージが古い版です。設定画面の「省負荷・GPU」タブにある自動セットアップで作り直してください。');
     }
 
     this.activeBackend = plan.activeBackend;
     this.activeContainerName = plan.containerName || '';
+    this.activeRuntime = plan.runtime || null;
     this.effectiveDevice = plan.effectiveDevice;
     this.deviceReason = plan.deviceReason;
     this.fallbackUsed = plan.fallbackUsed;
@@ -849,8 +927,8 @@ class ServerManager extends EventEmitter {
       return this.getStatus();
     }
 
-    if (plan.activeBackend === 'wsl3' && plan.containerName) {
-      this._stopWsl3ContainerSync(plan.containerName);
+    if (plan.runtime && plan.containerName) {
+      this._stopContainerSync(plan.containerName);
     } else {
       this._cleanupStalePid();
     }
@@ -876,7 +954,7 @@ class ServerManager extends EventEmitter {
       this.pid = child.pid || null;
       this.startedAt = new Date().toISOString();
 
-      if (this.pid && plan.activeBackend !== 'wsl3') {
+      if (this.pid && !plan.runtime) {
         try {
           fs.writeFileSync(this.pidFile, String(this.pid), 'utf8');
         } catch {
@@ -1008,7 +1086,7 @@ class ServerManager extends EventEmitter {
     this._manualStop = true;
     this._clearHealthTimer();
 
-    const containerName = this.activeBackend === 'wsl3' ? this.activeContainerName : '';
+    const containerName = isContainerBackend(this.activeBackend) ? this.activeContainerName : '';
     if (!this.process && !this.pid && !containerName) {
       safeUnlink(this.pidFile);
       this._setState('stopped');
@@ -1020,7 +1098,7 @@ class ServerManager extends EventEmitter {
     this._stoppingPromise = (async () => {
       if (containerName) {
         // 停止には数秒かかるため、わんコメの画面を止めないよう待つ
-        await this._stopWsl3Container(containerName);
+        await this._stopContainer(containerName);
         this.activeContainerName = '';
       }
       if (targetPid) {
@@ -1047,9 +1125,9 @@ class ServerManager extends EventEmitter {
     this._startingPromise = null;
     this._manualStop = true;
     this._clearHealthTimer();
-    if (this.activeBackend === 'wsl3' && this.activeContainerName) {
-      this.logger.info(`WSL 3 コンテナ (${this.activeContainerName}) を同期停止します。`);
-      this._stopWsl3ContainerSync(this.activeContainerName);
+    if (isContainerBackend(this.activeBackend) && this.activeContainerName) {
+      this.logger.info(`コンテナ (${this.activeContainerName}) を同期停止します。`);
+      this._stopContainerSync(this.activeContainerName);
     }
     const targetPid = this.pid || (this.process && this.process.pid);
     if (targetPid) {

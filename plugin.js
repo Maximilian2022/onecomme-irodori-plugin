@@ -126,8 +126,9 @@ async function startInstalledVersion(context) {
 /**
  * 更新で入れ替えたファイルを、わんコメを再起動せずに読み直す。
  * 新しい版が起動できなければ、1つ前の版に戻して起動する
+ * @param {Object} [extra] 新しい版の init へ渡す追加の情報
  */
-async function reloadPlugin() {
+async function reloadPlugin(extra = {}) {
   if (!runtime) return;
   const { context, updater, serverManager, logger } = runtime;
   stopRequested = false;
@@ -136,7 +137,7 @@ async function reloadPlugin() {
   await shutdown();
   if (stopRequested) return;
 
-  const base = { ...context, host, reloaded: true };
+  const base = { ...context, ...extra, host, reloaded: true };
   let next;
   try {
     next = await startInstalledVersion(base);
@@ -155,6 +156,23 @@ async function reloadPlugin() {
   Object.assign(host, next);
   if (removeExitHooks) removeExitHooks();
   if (stopRequested) await next.destroy();
+}
+
+/**
+ * 自動更新が許可されていて新しい版があれば、読み上げサーバーを起動する前に入れ替える
+ * @returns {Promise<boolean>} 入れ替えたら true（この版の起動は続けない）
+ */
+async function updateOnStartup(current) {
+  const { updater, logger } = current;
+  try {
+    if (!await updater.applyOnStartup() || runtime !== current) return false;
+  } catch (err) {
+    logger.warn(`自動更新を見送りました: ${err.message}`);
+    return false;
+  }
+  // 起動時に設定画面を開く設定を、新しい版へ引き継ぐ
+  await reloadPlugin({ openUi: true, autoUpdatedFrom: updater.runningVersion });
+  return true;
 }
 
 /**
@@ -225,6 +243,7 @@ const plugin = {
     const updater = new Updater({ pluginDir, logger });
     updater.notice = context.notice || '';
     if (context.notice) logger.error(context.notice);
+    else if (context.autoUpdatedFrom) logger.info(`プラグインを ${context.autoUpdatedFrom} から ${version} に自動で更新しました。`);
     const commenters = new RecentCommenters();
     const webServer = new WebServer({
       pluginDir,
@@ -276,23 +295,31 @@ const plugin = {
 
     // ハードウェア検出をバックグラウンドで開始し、自動起動設定がONならTTSサーバーも起動
     const cfg = configManager.get();
-    if (cfg.autoStartServer) {
-      serverManager.start().catch((err) => {
-        logger.error(`TTSサーバー自動起動エラー: ${err.message}`);
-      });
-    } else {
+    const startServer = () => serverManager.start().catch((err) => {
+      logger.error(`TTSサーバー自動起動エラー: ${err.message}`);
+    });
+    const autoUpdate = cfg.checkUpdates && cfg.autoUpdate && !context.reloaded;
+    if (autoUpdate) {
+      const current = runtime;
+      updateOnStartup(current).then((updated) => {
+        if (!updated && runtime === current && cfg.autoStartServer) startServer();
+      }).catch((err) => logger.error(`自動更新エラー: ${err.message}`));
+    } else if (cfg.autoStartServer) {
+      startServer();
+    }
+    if (!cfg.autoStartServer) {
       hardwareDetector.detectHardware({ speechExePath: serverManager.getSpeechExePath(cfg) }).catch(() => {});
       logger.info('autoStartServer が無効のため、TTSサーバーは手動起動待ちです。');
     }
 
-    // 新しい版の確認だけを裏で行う（失敗しても通常どおり動作し、自動では適用しない）
-    if (cfg.checkUpdates) {
+    // 新しい版の確認だけを裏で行う（失敗しても通常どおり動作する）
+    if (cfg.checkUpdates && !autoUpdate) {
       updater.check().then((s) => {
         if (s.available) logger.info(`新しい版 ${s.latest} があります（現在 ${s.current}）。設定画面から更新できます。`);
       });
     }
 
-    if (webServer.server && !context.reloaded) {
+    if (webServer.server && (!context.reloaded || context.openUi)) {
       runtime.openUiTimer = scheduleOpenUi({ configManager, ttsClient, serverManager, webServer, logger });
     }
 

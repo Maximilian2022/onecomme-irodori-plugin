@@ -164,16 +164,19 @@ async function fetchStatus(populateForm = false) {
       banner.innerHTML = `<div class="banner-row"><span>🛡️ Windows の Smart App Control (SAC) によりブロックされました。WSL 3 モードへの切替をおすすめします。</span><button class="btn btn-sm btn-primary" id="btn-jump-wsl3">WSL 3 設定を開く</button></div>`;
       banner.classList.remove('hidden');
       $('btn-jump-wsl3')?.addEventListener('click', () => switchTab('performance'));
-    } else if (sacState === 'on' && srv.activeBackend !== 'wsl3') {
+    } else if (sacState === 'on' && !['wsl3', 'docker'].includes(srv.activeBackend)) {
       banner.innerHTML = `<div class="banner-row"><span>🛡️ Windows の Smart App Control (SAC) が有効です。安定動作のため WSL 3 モード（SAC完全対応）をおすすめします。</span><button class="btn btn-sm btn-primary" id="btn-jump-wsl3">WSL 3 設定を開く</button></div>`;
       banner.classList.remove('hidden');
       $('btn-jump-wsl3')?.addEventListener('click', () => switchTab('performance'));
     } else if (srv.state === 'not_installed') {
-      banner.innerHTML = `<div class="banner-row"><span>⚠ 推論ランタイムが未セットアップです。「WSL 3 自動セットアップ」または setup.bat を実行してください。</span><button class="btn btn-sm btn-primary" id="btn-jump-wsl3">セットアップを開く</button></div>`;
+      const reason = srv.activeBackend === 'docker' && srv.lastError
+        ? srv.lastError
+        : '推論ランタイムが未セットアップです。「WSL 3 自動セットアップ」または setup.bat を実行してください。';
+      banner.innerHTML = `<div class="banner-row"><span>⚠ ${escapeHtml(reason)}</span><button class="btn btn-sm btn-primary" id="btn-jump-wsl3">セットアップを開く</button></div>`;
       banner.classList.remove('hidden');
       $('btn-jump-wsl3')?.addEventListener('click', () => switchTab('performance'));
-    } else if (srv.activeBackend === 'wsl3' && data.sac?.wsl3?.imageOutdated) {
-      banner.innerHTML = '<div class="banner-row"><span>⬆ プラグインの更新に合わせて、WSL 3 コンテナイメージの作り直しが必要です。</span><button class="btn btn-sm btn-primary" id="btn-jump-wsl3">WSL 3 設定を開く</button></div>';
+    } else if (data.sac?.[srv.activeBackend]?.imageOutdated) {
+      banner.innerHTML = '<div class="banner-row"><span>⬆ プラグインの更新に合わせて、コンテナイメージの作り直しが必要です。</span><button class="btn btn-sm btn-primary" id="btn-jump-wsl3">設定を開く</button></div>';
       banner.classList.remove('hidden');
       $('btn-jump-wsl3')?.addEventListener('click', () => switchTab('performance'));
     } else if (srv.fallbackUsed && srv.deviceReason) {
@@ -245,11 +248,33 @@ function renderSacInfo(sacInfo) {
   const imgClass = w.imageBuilt && !w.imageOutdated ? 'hw-ok' : 'hw-warn';
   const imgState = !w.imageBuilt ? '未構築' : `${w.imageOutdated ? '更新が必要' : '構築済み'} (${escapeHtml(w.imageName)})`;
   const imgHint = !w.imageBuilt ? '下のボタンで自動セットアップ' : (w.imageOutdated ? '下のボタンで作り直してください' : 'すぐ起動できます');
+  const d = sacInfo.docker || {};
+  renderDockerOption(Boolean(d.installed));
   container.innerHTML = [
     `<div class="hw-item ${sacClass}"><strong>Smart App Control (SAC)</strong>${escapeHtml(s.label || '不明')}<br><span class="muted">${s.state === 'on' ? 'WSL 3 モード推奨' : '通常・WSL 3 両方利用可'}</span></div>`,
     `<div class="hw-item ${wslClass}"><strong>WSL 3 (wslc.exe)</strong>${w.available ? `利用可能 (${escapeHtml(w.version || 'OK')})` : '未導入'}<br><span class="muted">${w.available ? 'Docker不要でコンテナ起動可' : '「WSL 3 へアップデート」を実行'}</span></div>`,
     `<div class="hw-item ${imgClass}"><strong>WSL 3 コンテナイメージ</strong>${imgState}<br><span class="muted">${imgHint}</span></div>`,
+    d.installed ? dockerCard(d) : '',
   ].join('');
+}
+
+/** Docker Desktop の状態。選んでいないときは問い合わせないため、導入済みかどうかだけを示す */
+function dockerCard(d) {
+  const [ok, text, hint] = !d.queried ? [true, '導入済み', '推論バックエンドで選べます']
+    : !d.running ? [false, '停止中', 'サーバーの起動時に、自動で起動します']
+      : !d.wsl2 ? [false, 'WSL 2 以外で動作中', 'Docker Desktop の設定で WSL 2 を選んでください']
+        : !d.imageBuilt ? [false, 'イメージは未構築', '下のボタンで自動セットアップ']
+          : d.imageOutdated ? [false, 'イメージの更新が必要', '下のボタンで作り直してください']
+            : [true, 'イメージ構築済み', 'すぐ起動できます'];
+  return `<div class="hw-item ${ok ? 'hw-ok' : 'hw-warn'}"><strong>Docker Desktop</strong>${text}${d.version ? ` (${escapeHtml(d.version)})` : ''}<br><span class="muted">${hint}</span></div>`;
+}
+
+/** Docker Desktop は、導入済みの PC でだけ選べるようにする */
+function renderDockerOption(installed) {
+  $('btn-docker-setup').classList.toggle('hidden', !installed);
+  $('docker-hint').classList.toggle('hidden', !installed);
+  const select = $('cfg-backend');
+  select.querySelector('option[value="docker"]').hidden = !installed && select.value !== 'docker';
 }
 
 // 内訳の棒の区分。細かい工程は、押したときの詳細で示す
@@ -364,13 +389,15 @@ function renderDiagnostics(install, srv, sacInfo) {
   const item = (title, ok, detail) =>
     `<div class="hw-item ${ok ? 'hw-ok' : 'hw-warn'}"><strong>${ok ? '✅' : '⚠'} ${title}</strong><span class="muted">${escapeHtml(detail)}</span></div>`;
   const sacLabel = sacInfo?.sac?.label || '不明';
-  const sacSafe = sacInfo?.sac?.state !== 'on' || install.wsl3ImageBuilt;
+  const containerBuilt = install.wsl3ImageBuilt || install.dockerImageBuilt;
+  const sacSafe = sacInfo?.sac?.state !== 'on' || containerBuilt;
   grid.innerHTML = [
     item('Windows SAC 状態', sacSafe, `${sacLabel}${sacInfo?.sac?.state === 'on' ? '（WSL 3 利用推奨）' : ''}`),
     item('WSL 3 コンテナ', install.wsl3ImageBuilt, install.wsl3ImageBuilt ? 'イメージ構築済み（SAC完全対応）' : (install.wsl3Available ? 'wslc.exe OK / イメージ未構築' : 'WSL 3 未導入')),
+    ...(install.dockerInstalled && sacInfo?.docker?.queried ? [item('Docker Desktop コンテナ', install.dockerImageBuilt, install.dockerImageBuilt ? 'イメージ構築済み' : 'イメージ未構築、または停止中')] : []),
     item('Irodori-TTS-Server', install.installed, install.installed ? '導入済み (Python venv OK)' : '未導入（WSL 3 または setup.bat）'),
     item('speech.cpp (Vulkan)', install.speechCppInstalled, install.speechCppInstalled ? '導入済み（iGPU/CPU高速利用可）' : '未導入（setup.bat を実行）'),
-    item('YouTube抽出 & BGM除去', install.extractorVenvExists || install.wsl3ImageBuilt, install.wsl3ImageBuilt ? 'WSL 3 コンテナ内で実行可能' : (install.extractorVenvExists ? 'extractor-venv 導入済み' : '未導入')),
+    item('YouTube抽出 & BGM除去', install.extractorVenvExists || containerBuilt, containerBuilt ? 'コンテナ内で実行可能' : (install.extractorVenvExists ? 'extractor-venv 導入済み' : '未導入')),
     item('実稼働ステータス', srv.state === 'ready', `backend=${srv.activeBackend || '-'}, device=${srv.effectiveDevice || '-'}, warmedUp=${Boolean(srv.warmedUp)}`),
   ].join('');
 }
@@ -475,6 +502,8 @@ function applyConfigToForm(cfg) {
   $('cfg-open-ui').checked = Boolean(cfg.openUiOnStart);
   $('cfg-warmup').checked = cfg.warmupOnStart !== false;
   $('cfg-check-updates').checked = cfg.checkUpdates !== false;
+  $('cfg-auto-update').checked = Boolean(cfg.autoUpdate);
+  $('cfg-auto-update').disabled = cfg.checkUpdates === false;
   $('cfg-fallback').checked = Boolean(cfg.fallbackToOneComme);
   $('cfg-split-playback').checked = cfg.splitPlayback !== false;
 
@@ -505,9 +534,14 @@ $('cfg-volume').addEventListener('input', (e) => {
 document.querySelectorAll('input[name="integrationMode"]').forEach((r) => r.addEventListener('change', updateModeVisibility));
 
 // WSL 3 自動セットアップ & 進捗バー
+function setSetupButtonsDisabled(disabled) {
+  $('btn-wsl3-setup').disabled = disabled;
+  $('btn-docker-setup').disabled = disabled;
+}
+
 function attachWsl3Polling(job) {
   wsl3StartTimeMs = job.startedAt ? new Date(job.startedAt).getTime() : Date.now();
-  $('btn-wsl3-setup').disabled = true;
+  setSetupButtonsDisabled(true);
   $('wsl3-progress-wrap').classList.remove('hidden');
   $('wsl3-spinner').classList.remove('hidden');
   $('wsl3-progress-fill').classList.add('animated');
@@ -539,7 +573,7 @@ function attachWsl3Polling(job) {
         clearInterval(wsl3ElapsedTimer);
         $('wsl3-spinner').classList.add('hidden');
         $('wsl3-progress-fill').classList.remove('animated');
-        $('btn-wsl3-setup').disabled = false;
+        setSetupButtonsDisabled(false);
         showToast(cur.message);
         fetchStatus(true);
       } else if (cur.status === 'error') {
@@ -548,14 +582,14 @@ function attachWsl3Polling(job) {
         clearInterval(wsl3ElapsedTimer);
         $('wsl3-spinner').classList.add('hidden');
         $('wsl3-progress-fill').classList.remove('animated');
-        $('btn-wsl3-setup').disabled = false;
+        setSetupButtonsDisabled(false);
         showToast(`セットアップエラー: ${cur.error}`);
       }
     } catch {
       clearInterval(wsl3PollTimer);
       wsl3PollTimer = null;
       clearInterval(wsl3ElapsedTimer);
-      $('btn-wsl3-setup').disabled = false;
+      setSetupButtonsDisabled(false);
     }
   }, 1000);
 }
@@ -640,6 +674,11 @@ $('btn-update-apply').addEventListener('click', (e) => runUpdateAction('apply', 
 $('btn-update-rollback').addEventListener('click', (e) => runUpdateAction('rollback', e.currentTarget, '1つ前の版に戻しますか？\n音声合成サーバーを起動し直すため、1分ほど読み上げが止まり、待機中のコメントは取り消されます。'));
 $('cfg-check-updates').addEventListener('change', async (e) => {
   await apiJson('/api/config', { method: 'POST', body: JSON.stringify({ checkUpdates: e.target.checked }) });
+  $('cfg-auto-update').disabled = !e.target.checked;
+  showToast('設定を保存しました');
+});
+$('cfg-auto-update').addEventListener('change', async (e) => {
+  await apiJson('/api/config', { method: 'POST', body: JSON.stringify({ autoUpdate: e.target.checked }) });
   showToast('設定を保存しました');
 });
 $('btn-rebuild-container').addEventListener('click', () => runRebuild('container', 'コンテナを最初から作り直しますか？\n数GBのダウンロードがあり、10分以上かかることがあります。最後のモデル準備の間だけ読み上げが止まり、終わると自動で再開します。'));
@@ -648,24 +687,31 @@ $('btn-rebuild-venv').addEventListener('click', () => runRebuild('venv', 'Python
 $('btn-refresh-sac').addEventListener('click', async () => {
   const info = await apiJson('/api/sac?refresh=1');
   renderSacInfo(info);
-  showToast('SAC / WSL 3 状態を再診断しました');
+  showToast('コンテナ環境の状態を再診断しました');
 });
 
-$('btn-wsl3-setup').addEventListener('click', async () => {
+async function startContainerSetup(target, label) {
+  const button = $(target === 'docker' ? 'btn-docker-setup' : 'btn-wsl3-setup');
+  button.disabled = true;
+  if (target === 'docker') showToast('Docker Desktop を確認しています。停止中の場合は、起動を待ちます...');
   try {
     const res = await apiJson('/api/wsl3/setup', {
       method: 'POST',
       body: JSON.stringify({
+        target,
         backendExtra: $('wsl3-build-backend').value,
         autoSwitch: true,
       }),
     });
     attachWsl3Polling(res.job);
-    showToast('WSL 3 コンテナイメージの自動ビルドを開始しました');
+    showToast(`${label} のイメージの作成を開始しました`);
   } catch (err) {
+    button.disabled = false;
     showToast(err.message);
   }
-});
+}
+$('btn-wsl3-setup').addEventListener('click', () => startContainerSetup('wsl3', 'WSL 3'));
+$('btn-docker-setup').addEventListener('click', () => startContainerSetup('docker', 'Docker Desktop'));
 
 $('btn-wsl3-update').addEventListener('click', async () => {
   const wrap = $('wsl3-update-progress');

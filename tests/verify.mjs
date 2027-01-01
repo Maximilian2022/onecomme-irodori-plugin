@@ -27,6 +27,7 @@ const { ServerManager } = require('../src/server-manager.js');
 const { TtsClient, splitForPlayback, preprocessText } = require('../src/tts-client.js');
 const { Wsl3SetupManager } = require('../src/wsl3-setup.js');
 const { StageCollector, splitSteps, analyzeLatency } = require('../src/latency.js');
+const { containerRuntime, parseDockerInfo } = require('../src/container-runtime.js');
 const { scheduleOpenUi } = require('../src/ui-opener.js');
 const { Updater, storedName, disarmOldBackups, readZip, compareVersions, MANAGED_ENTRIES } = require('../src/updater.js');
 const { AudioPlayer, prepareWav, autoSpeed } = require('../src/audio-player.js');
@@ -499,6 +500,45 @@ try {
     assert.ok(ytCmd.args.includes('/app/voices/my_voice.wav'));
   });
 
+  await test('Docker Desktop: 状態の読み取り・起動の条件・引数・声の抽出', () => {
+    const info = (kernel) => JSON.stringify({ KernelVersion: kernel, OSType: 'linux', ServerVersion: '29.1' });
+    assert.deepEqual(parseDockerInfo(info('6.6.87.2-microsoft-standard-WSL2')), { running: true, wsl2: true, version: '29.1' });
+    assert.equal(parseDockerInfo(info('6.12.5-linuxkit')).wsl2, false);
+    assert.equal(parseDockerInfo('{"ServerVersion":"","ServerErrors":["failed"]}').running, false);
+    assert.equal(parseDockerInfo('').running, false);
+
+    const dir = path.join(tmpDir, 'docker-sm');
+    const cm = new ConfigManager({ pluginDir: dir, initialData: { server: { backend: 'docker' } } });
+    assert.equal(cm.get().server.backend, 'docker');
+    const sm = new ServerManager({ pluginDir: dir, configManager: cm, logger: new RingLogger(20) });
+    const dockerPath = 'C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe';
+    const ready = { installed: true, dockerPath, queried: true, running: true, wsl2: true, imageBuilt: true };
+    const plan = (server, docker, gpu = 'NVIDIA GeForce RTX 5090') => sm.resolveExecutionPlan(
+      cm.update({ server: { computeDevice: 'auto', ...server } }).config,
+      { dgpus: [{ name: gpu, memoryMiB: 24000 }], igpus: [{ name: 'Intel(R) Graphics' }], vulkanDevices: [] },
+      { installed: true, speechCppInstalled: true },
+      { sac: { state: 'on' }, wsl3: { available: true, wslcPath: 'wslc.exe', imageBuilt: true }, docker },
+    );
+    const ok = plan({}, ready);
+    assert.deepEqual([ok.activeBackend, ok.effectiveDevice, ok.command], ['docker', 'dgpu', dockerPath]);
+    assert.deepEqual(ok.args.slice(0, 3), ['--context', 'desktop-linux', 'run']);
+    assert.ok(ok.args.includes('--gpus') && ok.args.includes('onecom-irodori:latest'));
+    // 使えない状態では、ほかの方式へ黙って切り替えず、理由を示す
+    for (const [change, reason] of [[{ installed: false }, /見つかりません/], [{ running: false }, /起動できません/], [{ wsl2: false }, /WSL 2/], [{ imageBuilt: false }, /自動セットアップ/]]) {
+      const blocked = plan({}, { ...ready, ...change });
+      assert.deepEqual([blocked.activeBackend, blocked.command], ['docker', null]);
+      assert.match(blocked.deviceReason, reason);
+    }
+    const igpu = plan({ computeDevice: 'igpu' }, ready);
+    assert.deepEqual([igpu.effectiveDevice, igpu.fallbackUsed, igpu.args.includes('--gpus')], ['cpu', true, false]);
+    assert.equal(igpu.args.at(-1), 'onecom-irodori:latest');
+    assert.equal(plan({}, ready, 'AMD Radeon RX 7900 XTX').args.includes('--gpus'), false);
+
+    const yt = new YoutubeExtractor({ pluginDir: dir, configManager: cm, logger: new RingLogger(20) });
+    const cmd = yt.buildExtractCommand({ url: 'https://youtu.be/x', safeVoiceId: 'v', startSec: 0, duration: 10, maxClip: 10, sacInfo: { sac: { state: 'off' }, docker: ready } });
+    assert.deepEqual([cmd.mode, cmd.command, cmd.args[1]], ['docker', dockerPath, 'desktop-linux']);
+  });
+
   // 9. 再生経路（実際の PowerShell ワーカーで無音WAVを再生する）
   await test('audio-player: 音量適用・開始/停止・古い応答との照合', async () => {
     const wav = Buffer.concat([makeDummyWav().subarray(0, 44), Buffer.alloc(48000 * 2)]);
@@ -925,6 +965,9 @@ try {
 
     const back = await up.rollback();
     assert.equal(back.installed, '1.0.0');
+    // 自分で前に戻した版は自動では入れ直さず、さらに新しい版は入れる
+    assert.equal(await up.applyOnStartup(), false);
+    assert.equal(read('plugin.js'), '1.0.0');
     assert.equal(back.previous, '1.10.0');
     assert.deepEqual(pluginFiles(), ['plugin.js']);
     assert.equal(read('plugin.js'), '1.0.0');
@@ -951,6 +994,9 @@ try {
     assert.throws(() => readZip(makeZip({ 'onecom-irodori/../../evil.js': 'x' })), /不正なパス/);
     const offline = new Updater({ pluginDir: dir, logger: new RingLogger(20), fetchImpl: async () => { throw new Error('offline'); } });
     assert.equal((await offline.check()).available, false);
+    assert.equal(await offline.applyOnStartup(), false);
+    const slow = new Updater({ pluginDir: dir, logger: new RingLogger(20), fetchImpl: () => new Promise(() => {}) });
+    assert.equal(await slow.applyOnStartup(20), false, '回線が遅いときは待ち続けない');
     fs.mkdirSync(path.join(dir, '.git'));
     await assert.rejects(up.apply(), /Git/);
   });
@@ -1326,7 +1372,7 @@ try {
 
     const mgr = new Wsl3SetupManager({ pluginDir: process.cwd(), configManager: cm, sacDetector: null, logger });
     const job = { percent: 50, message: '', lastLogLine: '' };
-    const run = (code) => mgr._prepareModels(process.execPath, ['-e', code], job, (l) => { job.lastLogLine = l; });
+    const run = (code) => mgr._prepareModels(containerRuntime('wsl3', process.execPath), ['-e', code], job, (l) => { job.lastLogLine = l; });
     assert.equal(await run("console.log('PREPARE:100:完了')"), '');
     assert.deepEqual([job.percent, job.message], [99, '完了']);
     assert.equal(await run("console.log('PREPARE_ERROR:通信エラー');process.exit(1)"), '通信エラー');

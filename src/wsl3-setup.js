@@ -6,10 +6,11 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { resolveWsl3Image } = require('./config');
 const { findPwsh, safeExecFile } = require('./utils');
+const { containerRuntime, startDockerDesktop } = require('./container-runtime');
 const { isCudaGpu, isModernIntelIgpu } = require('./hardware-detector');
 
 /**
- * .bat / .ps1 を一切経由せず、Microsoft 署名済みの wslc.exe（WSL 3）を直接呼び出して
+ * .bat / .ps1 を一切経由せず、Microsoft 署名済みの wslc.exe（WSL 3）か、導入済みの Docker Desktop を直接呼び出して
  * Irodori-TTS + YouTube抽出コンテナイメージを自動ビルド・管理するクラス
  */
 class Wsl3SetupManager {
@@ -66,9 +67,9 @@ class Wsl3SetupManager {
     });
   }
 
-  _imageId(wslcExe, imageName) {
+  _imageId(runtime, imageName) {
     return new Promise((resolve) => {
-      execFile(wslcExe, ['image', 'inspect', imageName], { timeout: 10000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
+      execFile(runtime.command, runtime.args(['image', 'inspect', imageName]), { timeout: 10000, windowsHide: true, env: runtime.env, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
         try {
           resolve(err ? '' : String(JSON.parse(stdout)[0].Id || ''));
         } catch {
@@ -181,12 +182,12 @@ class Wsl3SetupManager {
    * ビルドしたイメージで、モデルのダウンロードと GPU の初回コンパイルを済ませる
    * @returns {Promise<string>} 失敗理由。成功なら空文字
    */
-  _prepareModels(wslcExe, args, job, pushLog) {
+  _prepareModels(runtime, args, job, pushLog) {
     return new Promise((resolve) => {
       let failure = '';
       let child;
       try {
-        child = spawn(wslcExe, args, { cwd: this.pluginDir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        child = spawn(runtime.command, runtime.args(args), { cwd: this.pluginDir, env: runtime.env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       } catch (err) {
         resolve(err.message);
         return;
@@ -217,14 +218,15 @@ class Wsl3SetupManager {
   }
 
   /**
-   * WSL 3 コンテナイメージのビルドと、モデルの準備を開始する（同時1ジョブ）
+   * コンテナイメージのビルドと、モデルの準備を開始する（同時1ジョブ）
    * @param {Object} [options]
-   * @param {(cfg: Object, useGpu: boolean) => string[]} [options.buildPrepareArgs] モデル準備用の wslc 引数。省略時は準備しない
+   * @param {'wsl3'|'docker'} [options.target] イメージを作る場所
+   * @param {(cfg: Object, useGpu: boolean) => string[]} [options.buildPrepareArgs] モデル準備用の run 引数。省略時は準備しない
    * @param {() => Promise<void>} [options.beforePrepare] GPU を空けるため、動作中のサーバーを止める処理
    * @param {() => void} [options.afterFinish] ビルド成功後、すべて終わったときに呼ぶ
    */
   async startSetup({
-    backendExtra = 'auto', autoSwitch = true, noCache = false,
+    target = 'wsl3', backendExtra = 'auto', autoSwitch = true, noCache = false,
     buildPrepareArgs = null, beforePrepare = async () => {}, afterFinish = () => {},
   } = {}) {
     if (this.activeJobId) {
@@ -238,28 +240,44 @@ class Wsl3SetupManager {
     const s = cfg.server || {};
     const hfVolume = s.wsl3HfVolume || 'onecom-irodori-hf';
 
-    const sacInfo = await this.sacDetector.detect({ imageName: resolveWsl3Image(s), force: true });
-    if (!sacInfo.wsl3.available || !sacInfo.wsl3.wslcPath) {
+    const useDocker = target === 'docker';
+    const detectOptions = { imageName: resolveWsl3Image({ ...s, backend: target }), docker: useDocker, force: true };
+    let sacInfo = await this.sacDetector.detect(detectOptions);
+    if (useDocker) {
+      if (!sacInfo.docker.installed) throw new Error('Docker Desktop が見つかりません。');
+      if (!sacInfo.docker.running) {
+        this.logger.info('Docker Desktop を起動します...');
+        await startDockerDesktop(sacInfo.docker.dockerPath);
+        sacInfo = await this.sacDetector.detect(detectOptions);
+      }
+      if (!sacInfo.docker.running) throw new Error('Docker Desktop を起動できませんでした。Docker Desktop の画面で状態を確認してください。');
+      if (!sacInfo.docker.wsl2) throw new Error('Docker Desktop の設定の「Virtual Machine Manager」で WSL 2 を選んでから、もう一度お試しください。');
+      if (this.activeJobId) throw new Error('別のセットアップが実行中です。完了するまでお待ちください。');
+    } else if (!sacInfo.wsl3.available || !sacInfo.wsl3.wslcPath) {
       throw new Error('WSL 3 (wslc.exe) が見つかりません。先に「WSL 3 を導入・更新」を実行してください。');
     }
+    const runtime = useDocker
+      ? containerRuntime('docker', sacInfo.docker.dockerPath)
+      : containerRuntime('wsl3', sacInfo.wsl3.wslcPath);
 
     let extra = backendExtra;
     const hw = this.hardwareDetector
       ? await this.hardwareDetector.detectHardware()
       : { dgpus: [], igpus: [] };
     const hasCuda = (hw.dgpus || []).some(isCudaGpu);
+    if (useDocker && extra === 'igpu') throw new Error('Docker Desktop では内蔵 GPU を使えません。「自動」か「CPU のみ版」を選ぶか、WSL 3 をお使いください。');
     if (extra === 'auto' || !['cu128', 'cpu', 'igpu'].includes(extra)) {
       const hasIntelIgpu = (hw.igpus || []).some((g) => /intel/i.test(`${g.name} ${g.vendor}`));
       // CUDA 版が動かない PC では、新しい Intel iGPU があれば使い、無ければ CPU 版にする
-      const useIgpu = s.computeDevice === 'igpu'
+      const useIgpu = !useDocker && (s.computeDevice === 'igpu'
         ? hasIntelIgpu
-        : !hasCuda && s.computeDevice !== 'cpu' && (hw.igpus || []).some(isModernIntelIgpu);
+        : !hasCuda && s.computeDevice !== 'cpu' && (hw.igpus || []).some(isModernIntelIgpu));
       extra = useIgpu ? 'igpu' : (hasCuda ? 'cu128' : 'cpu');
     }
 
     // iGPU 版は専用イメージ。ビルドした版に合わせて使用デバイスも切り替える
     const computeDevice = extra === 'igpu' ? 'igpu' : (s.computeDevice === 'igpu' ? 'auto' : s.computeDevice);
-    const imageName = resolveWsl3Image({ ...s, backend: 'wsl3', computeDevice });
+    const imageName = resolveWsl3Image({ ...s, backend: target, computeDevice });
     const dockerfilePath = path.join(this.pluginDir, 'docker', extra === 'igpu' ? 'Dockerfile.wsl3-igpu' : 'Dockerfile.wsl3');
     if (!fs.existsSync(dockerfilePath)) {
       throw new Error(`Dockerfile が見つかりません: ${dockerfilePath}`);
@@ -271,7 +289,7 @@ class Wsl3SetupManager {
       status: 'running', // 'running' | 'completed' | 'error'
       step: 'volume',
       percent: 8,
-      message: `WSL 3 コンテナボリューム (${hfVolume}) を準備中...`,
+      message: `${runtime.label} のコンテナボリューム (${hfVolume}) を準備中...`,
       backendExtra: extra,
       imageName,
       logs: [],
@@ -316,19 +334,18 @@ class Wsl3SetupManager {
       }
     };
 
-    const wslcExe = sacInfo.wsl3.wslcPath;
-    this.logger.info(`WSL 3 自動セットアップ開始 (${jobId}): image=${imageName}, backend=${extra}`);
+    this.logger.info(`${runtime.label} 自動セットアップ開始 (${jobId}): image=${imageName}, backend=${extra}`);
 
     // 非同期で volume create → build を実行
     (async () => {
       // 1. ボリューム作成（既存エラーは無視）
       await new Promise((resolve) => {
-        execFile(wslcExe, ['volume', 'create', hfVolume], { timeout: 20000, windowsHide: true }, () => resolve());
+        execFile(runtime.command, runtime.args(['volume', 'create', hfVolume]), { timeout: 20000, windowsHide: true, env: runtime.env }, () => resolve());
       });
 
       job.step = 'build';
       job.percent = 15;
-      job.message = `WSL 3 イメージをビルド中 (${imageName} / ${extra})...`;
+      job.message = `${runtime.label} のイメージをビルド中 (${imageName} / ${extra})...`;
 
       const args = [
         'build',
@@ -340,10 +357,11 @@ class Wsl3SetupManager {
         this.pluginDir,
       ];
 
-      const oldImageId = await this._imageId(wslcExe, imageName);
+      const oldImageId = await this._imageId(runtime, imageName);
 
-      const child = spawn(wslcExe, args, {
+      const child = spawn(runtime.command, runtime.args(args), {
         cwd: this.pluginDir,
+        env: runtime.env,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -363,7 +381,7 @@ class Wsl3SetupManager {
 
       child.on('error', (err) => {
         job.status = 'error';
-        job.error = `wslc.exe 起動失敗: ${err.message}`;
+        job.error = `${path.basename(runtime.command)} 起動失敗: ${err.message}`;
         job.message = job.error;
         job.finishedAt = new Date().toISOString();
         this.activeJobId = null;
@@ -373,12 +391,12 @@ class Wsl3SetupManager {
       child.on('exit', async (code) => {
         if (code === 0) {
           // 置き換えられた自分の古いイメージを消す（1つ30GB近くあるため）。使用中なら残る
-          if (oldImageId && oldImageId !== await this._imageId(wslcExe, imageName)) {
-            execFile(wslcExe, ['image', 'remove', oldImageId], { timeout: 120000, windowsHide: true }, () => {});
+          if (oldImageId && oldImageId !== await this._imageId(runtime, imageName)) {
+            execFile(runtime.command, runtime.args(['image', 'remove', oldImageId]), { timeout: 120000, windowsHide: true, env: runtime.env }, () => {});
           }
-          await this.sacDetector.detect({ imageName, force: true });
+          await this.sacDetector.detect({ imageName, docker: useDocker, force: true });
           if (autoSwitch) {
-            this.configManager.update({ server: { backend: 'wsl3', computeDevice } });
+            this.configManager.update({ server: { backend: target, computeDevice } });
           }
           let prepareError = '';
           if (buildPrepareArgs) {
@@ -387,9 +405,9 @@ class Wsl3SetupManager {
             job.message = 'モデルを準備中...';
             try {
               await beforePrepare();
-              const next = { ...cfg, server: { ...s, backend: 'wsl3', computeDevice } };
+              const next = { ...cfg, server: { ...s, backend: target, computeDevice } };
               const useGpu = (extra === 'igpu' || (extra === 'cu128' && hasCuda)) && computeDevice !== 'cpu' && s.wsl3UseGpu !== 'never';
-              prepareError = await this._prepareModels(wslcExe, buildPrepareArgs(next, useGpu), job, pushLog);
+              prepareError = await this._prepareModels(runtime, buildPrepareArgs(next, useGpu), job, pushLog);
             } catch (err) {
               prepareError = err.message;
             }

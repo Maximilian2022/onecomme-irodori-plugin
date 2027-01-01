@@ -100,10 +100,14 @@ $Wsl3ImageOutdated = $false
 # 保存済みの設定から、使っている版（NVIDIA/CPU 版 or Intel iGPU 版）を判断する
 $StatePath = Join-Path $DestDir 'state.json'
 $SavedDevice = ''
+$UsesDocker = $false
 if (Test-Path -LiteralPath $StatePath) {
     try {
         $savedServer = (Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable)['server']
-        if ($savedServer) { $SavedDevice = [string]$savedServer['computeDevice'] }
+        if ($savedServer) {
+            $SavedDevice = [string]$savedServer['computeDevice']
+            $UsesDocker = $savedServer['backend'] -eq 'docker'
+        }
     } catch {}
 }
 
@@ -129,6 +133,9 @@ if ($HasWsl3) {
         }
     } catch {}
 }
+
+# Docker Desktop を選んでいる人には、WSL 3 のイメージの作り直しをすすめない（Docker 側は設定画面で案内する）
+if ($UsesDocker) { $Wsl3ImageOutdated = $false }
 
 $NativePython = Join-Path $DestDir 'runtime\Irodori-TTS-Server\.venv\Scripts\python.exe'
 $HasNative = Test-Path -LiteralPath $NativePython
@@ -157,7 +164,7 @@ Write-Host ""
 # 実行するセットアップモードを決定
 $SelectedMode = $SetupMode
 if ($SelectedMode -eq 'ask') {
-    if ($Wsl3ImageBuilt -or $HasNative) {
+    if ($Wsl3ImageBuilt -or $HasNative -or $UsesDocker) {
         if ($Wsl3ImageOutdated) {
             Write-Host "今回の更新では、WSL 3 コンテナイメージの作り直しが必要です。" -ForegroundColor Yellow
             Write-Host "  [Enter] 作り直す（おすすめ）"
@@ -345,7 +352,7 @@ if ($SelectedMode -eq 'native' -or $SelectedMode -eq 'both') {
     & $DestSetupScript
 }
 
-if ($SelectedMode -eq 'skip' -and -not $Wsl3ImageBuilt -and -not $HasNative) {
+if ($SelectedMode -eq 'skip' -and -not $Wsl3ImageBuilt -and -not $HasNative -and -not $UsesDocker) {
     $PendingMessage = "読み上げを使うには、もう一度 install-to-onecomme.bat を実行するか、設定画面（http://127.0.0.1:18765/）からセットアップしてください。"
 }
 
