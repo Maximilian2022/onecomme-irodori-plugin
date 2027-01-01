@@ -605,7 +605,7 @@ try {
     }
   });
 
-  await test('audio-player: 句読点で区切り、できた部分から順に再生（iGPU / CPU）', async () => {
+  await test('audio-player: 句読点で区切り、できた部分から順に再生（GPU の種類を問わない）', async () => {
     const long = '昨日のアーカイブも見ました！最後の逆転すごかったので、また同じメンバーでやってほしいです';
     assert.deepEqual(splitForPlayback(long), ['昨日のアーカイブも見ました！', '最後の逆転すごかったので、また同じメンバーでやってほしいです']);
     for (const t of ['さっきの回避うますぎてびっくりした', 'this is a long english comment', '[笑い]昨日のアーカイブも見ました！最後すごかった', '昨日のアーカイブも見ました！！w', '初見です、よろしく！']) {
@@ -615,7 +615,7 @@ try {
     for (const t of [long, 'えっ！？「まじで。」って言ってた…すごい、すごすぎる、ほんとに。次も見ます']) assert.equal(splitForPlayback(t).join(''), t);
 
     const cm = new ConfigManager({ pluginDir: path.join(tmpDir, 'split') });
-    const server = { state: 'ready', activeBackend: 'wsl3', effectiveDevice: 'igpu', getBaseUrl: () => '' };
+    const server = { state: 'ready', activeBackend: 'wsl3', effectiveDevice: 'dgpu', getBaseUrl: () => '' };
     const asked = [];
     const ttsClient = { synthesize: async (text) => { asked.push(text); return { buffer: makeDummyWav(), synthMs: 1 }; } };
     const ap = new AudioPlayer({ pluginDir: tmpDir, configManager: cm, ttsClient, serverManager: server, logger: new RingLogger(50) });
@@ -627,12 +627,25 @@ try {
       for (let i = 0; i < 40 && played < 3; i++) await new Promise((r) => setTimeout(r, 25));
       assert.deepEqual(asked, [...splitForPlayback(long), 'こんにちは']);
       assert.equal(ap.getLatencyStats().count, 2); // コメント単位で数える
-      server.effectiveDevice = 'dgpu';
+      cm.update({ splitPlayback: false });
       ap.enqueue(long);
       for (let i = 0; i < 40 && played < 4; i++) await new Promise((r) => setTimeout(r, 25));
       assert.equal(asked.at(-1), long);
     } finally {
       ap.destroy();
+    }
+  });
+
+  await test('audio-player: 句読点のない長文は文節で区切る', async () => {
+    const plain = '昨日の夜からずっと楽しみにしていたんですけど仕事が長引いて途中からしか見られなくて本当に残念です';
+    const cases = {
+      [plain]: ['昨日の夜からずっと楽しみにしていたんですけど', '仕事が長引いて途中からしか見られなくて本当に残念です'],
+      'このゲームの楽しみ方がよくわからないので初心者向けのおすすめ装備とか立ち回りを教えてもらえると嬉しいです':
+        ['このゲームの楽しみ方がよくわからないので', '初心者向けのおすすめ装備とか立ち回りを教えてもらえると嬉しいです'],
+    };
+    for (const [text, parts] of Object.entries(cases)) assert.deepEqual(splitForPlayback(text), parts);
+    for (const t of ['草'.repeat(50), 'あ'.repeat(50), 'thank you for the stream today it was really fun to watch and see you next time']) {
+      assert.deepEqual(splitForPlayback(t), [t]);
     }
   });
 

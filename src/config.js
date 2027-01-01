@@ -38,7 +38,7 @@ const DEFAULT_CONFIG = {
   seed: 42,
   numSteps: 0, // 0 の場合はモデルデフォルト（MF: 4ステップ / RF: 40ステップ）
   chunkingEnabled: false,
-  splitPlayback: true, // iGPU / CPU では句読点で区切り、できた区切りから順に再生する
+  splitPlayback: true, // 長い文を区切り、できた区切りから順に再生する
   maxTextLength: 80,
   maxQueueSize: 0, // 0 = 無制限（全コメントを読み上げる）
   autoSpeed: true, // 待ちが増えたら話速を上げ、減ったら戻す

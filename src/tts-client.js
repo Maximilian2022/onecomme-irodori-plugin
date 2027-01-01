@@ -56,15 +56,49 @@ const SPLIT_TOTAL_MIN = 13;
 const SPLIT_FIRST_MIN = 4;
 const SPLIT_REST_MIN = 18;
 
+// 句読点のない区切りがこれ以上長ければ、文節の切れ目でも分ける
+const PHRASE_FIRST_LIMIT = 24;
+const PHRASE_REST_LIMIT = 40;
+const PHRASE_FIRST_MIN = 10;
+const PHRASE_TAIL_MIN = 8;
+const PHRASE_CLAUSE_MAX = 32;
+// 「〜ので」「〜ました」などの文の切れ目を優先し、近くになければ助詞のあとで切る。
+// 後ろが漢字・カタカナの所に限り、「楽しみ方」「お願い」「〜ですね」の途中では切らない
+const CLAUSE_BREAK = /(?:けど|ので|たら|です|ます|ました)$/;
+const CLAUSE_NEXT = /^[^ねよかなわしすもはのらがけぞとっーw\p{P}\p{S}\p{N}\s]/u;
+const PHRASE_BREAK = /(?:[をはがにでともて]|から|なら|した)$/;
+const PHRASE_NEXT = /^[\p{sc=Han}\p{sc=Kana}]/u;
+const wordSegmenter = new Intl.Segmenter('ja', { granularity: 'word' });
+
+const spokenLength = (s) => (s.match(/[\p{L}\p{N}]/gu) || []).length;
+
+/** 長い区切りを文節の切れ目で分ける。切れ目がなければ1要素のまま返す */
+function splitAtPhrases(text, isFirst) {
+  const parts = [];
+  let rest = text;
+  while (spokenLength(rest) >= (isFirst && parts.length === 0 ? PHRASE_FIRST_LIMIT : PHRASE_REST_LIMIT)) {
+    const min = isFirst && parts.length === 0 ? PHRASE_FIRST_MIN : SPLIT_REST_MIN;
+    const places = Array.from(wordSegmenter.segment(rest), (x) => [rest.slice(0, x.index), rest.slice(x.index)])
+      .filter(([head, tail]) => spokenLength(head) >= min && spokenLength(tail) >= PHRASE_TAIL_MIN);
+    const place = places.find(([head, tail]) => spokenLength(head) <= PHRASE_CLAUSE_MAX
+      && (CLAUSE_BREAK.test(head) ? CLAUSE_NEXT.test(tail) : /て$/.test(head) && PHRASE_NEXT.test(tail)))
+      || places.find(([head, tail]) => PHRASE_BREAK.test(head) && PHRASE_NEXT.test(tail));
+    if (!place) break;
+    parts.push(place[0]);
+    rest = place[1];
+  }
+  return [...parts, rest];
+}
+
 /**
  * できた部分から再生を始められるよう、前処理済みの文を句読点で区切る。
+ * 句読点のない長い部分は、文節の切れ目で区切る。
  * 区切れない文・タグ付きの文は1要素のまま返す
  * @param {string} text
  * @returns {string[]}
  */
 function splitForPlayback(text) {
-  const spoken = (s) => (s.match(/[\p{L}\p{N}]/gu) || []).length;
-  if (/[[<]/.test(text) || spoken(text) < SPLIT_TOTAL_MIN) return [text];
+  if (/[[<]/.test(text) || spokenLength(text) < SPLIT_TOTAL_MIN) return [text];
 
   // 空白は日本語の直後にあるものだけを区切りとみなす（英文を単語で切らない）
   const pieces = text.match(/.+?(?:[。！？!?…、♪]+[」』）)]*|(?<=[\p{sc=Hira}\p{sc=Kana}\p{sc=Han}ー])\s+|$)/gsu) || [text];
@@ -72,16 +106,16 @@ function splitForPlayback(text) {
   let current = '';
   for (const piece of pieces) {
     current += piece;
-    if (spoken(current) >= (parts.length === 0 ? SPLIT_FIRST_MIN : SPLIT_REST_MIN)) {
+    if (spokenLength(current) >= (parts.length === 0 ? SPLIT_FIRST_MIN : SPLIT_REST_MIN)) {
       parts.push(current);
       current = '';
     }
   }
   if (current) {
-    if (parts.length > 0 && spoken(current) < SPLIT_FIRST_MIN) parts[parts.length - 1] += current;
+    if (parts.length > 0 && spokenLength(current) < SPLIT_FIRST_MIN) parts[parts.length - 1] += current;
     else parts.push(current);
   }
-  return parts.map((p) => p.trim()).filter(Boolean);
+  return parts.flatMap((p, i) => splitAtPhrases(p, i === 0)).map((p) => p.trim()).filter(Boolean);
 }
 
 /**

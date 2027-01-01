@@ -326,7 +326,7 @@ class AudioPlayer {
   }
 
   /**
-   * 次に合成する1件を取り出す。合成に時間のかかる iGPU / CPU では文を句読点で区切り、
+   * 次に合成する1件を取り出す。長い文は区切り、
    * 最初の区切りだけを返して残りは列の先頭へ戻す（できた区切りから再生を始めるため）
    */
   _takeNextPart(cfg) {
@@ -336,8 +336,7 @@ class AudioPlayer {
       const waiting = new Set([...this.pendingQueue, ...this.readyQueue].map((x) => x.id)).size;
       item.overrides = { ...item.overrides, speed: autoSpeed(waiting, cfg) };
     }
-    const device = this.serverManager ? this.serverManager.effectiveDevice : '';
-    if (item.isPart || !cfg.splitPlayback || !['igpu', 'cpu'].includes(device)) return item;
+    if (item.isPart || !cfg.splitPlayback) return item;
 
     const text = item.overrides.skipPreprocess ? item.text : preprocessText(item.text, cfg);
     const parts = splitForPlayback(text);
