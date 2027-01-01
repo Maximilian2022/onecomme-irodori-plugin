@@ -627,6 +627,7 @@ class WebServer {
         queueWaitMs: 0,
         totalMs: result.synthMs,
         text: `[テスト] ${text}`,
+        timing: { audioBytes: result.buffer.length, synthDoneAt: Date.now() },
       });
 
       res.writeHead(200, {
@@ -726,6 +727,7 @@ class WebServer {
         queueWaitMs: 0,
         totalMs: result.synthMs,
         text: `[OpenAI互換] ${inputText}`,
+        timing: { audioBytes: result.buffer.length, synthDoneAt: Date.now() },
       });
 
       res.writeHead(200, {

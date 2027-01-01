@@ -7,6 +7,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { EventEmitter } from 'node:events';
 import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +26,7 @@ const {
 const { ServerManager } = require('../src/server-manager.js');
 const { TtsClient, splitForPlayback, preprocessText } = require('../src/tts-client.js');
 const { Wsl3SetupManager } = require('../src/wsl3-setup.js');
+const { StageCollector, splitSteps, analyzeLatency } = require('../src/latency.js');
 const { scheduleOpenUi } = require('../src/ui-opener.js');
 const { Updater, storedName, disarmOldBackups, readZip, compareVersions, MANAGED_ENTRIES } = require('../src/updater.js');
 const { AudioPlayer, prepareWav, autoSpeed } = require('../src/audio-player.js');
@@ -765,16 +767,83 @@ try {
     const sm = new ServerManager({ pluginDir: dir, configManager: cm, logger, ttsClient: tc });
     sm.lastError = '秘密の声 を読み込めません';
     const ap = new AudioPlayer({ pluginDir: dir, configManager: cm, ttsClient: tc, serverManager: sm, logger });
-    ap.recordLatency({ synthMs: 1, queueWaitMs: 1, totalMs: 2, text: '秘密の本文' });
+    ap.recordLatency({ synthMs: 600, queueWaitMs: 1, totalMs: 1601, text: '秘密の本文', timing: { playMs: 1000 } });
     const report = await buildDiagnosticsReport({
       pluginDir: dir, configManager: cm, serverManager: sm, audioPlayer: ap, ttsClient: tc, logger, version: '9.9.9',
       hardwareDetector: { getCached: () => { throw new Error('検出失敗'); } },
     });
     assert.ok(!/秘密|secret-id/.test(report), '本文・声・人の名前を含まない');
     assert.ok(!report.includes('\u2063'));
-    for (const s of ['9.9.9', '最初のエラー', '定型79', '取得できませんでした: 検出失敗', '[声] を読み込めません']) assert.ok(report.includes(s), s);
+    for (const s of ['9.9.9', '最初のエラー', '定型79', '取得できませんでした: 検出失敗', '[声] を読み込めません', 'いちばん長い工程: 再生の開始（62%）', '[超過] 5文字 前のコメント待ち 1ms / 合成（内訳なし） 600ms / 再生の開始 1000ms']) assert.ok(report.includes(s), s);
     assert.ok(!report.includes('定型5\r\n'), '古い定型の記録は残さない');
     assert.ok(report.indexOf('最初のエラー') < report.indexOf('定型79'));
+    ap.destroy();
+  });
+
+  await test('応答時間の解析: 工程への分解・ログとの突き合わせ・原因の判定', async () => {
+    const log = (bytes) => [
+      'INFO:irodori_openai_tts.app:speech synthesis started: model=irodori-tts voice=v format=wav chars=23',
+      'INFO:irodori_openai_tts.app:irodori runtime: [runtime] start synthesize model_device=cuda seconds=None steps=40',
+      'INFO:irodori_openai_tts.app:irodori runtime: [runtime] tokenize_text: 1.7 ms',
+      'INFO:irodori_openai_tts.app:irodori runtime: [runtime] prepare_reference: 20.0 ms',
+      'INFO:irodori_openai_tts.app:irodori runtime: [runtime] predict_duration: 8.3 ms',
+      'INFO:irodori_openai_tts.app:irodori runtime: [runtime] sample_rf: 100.0 ms',
+      'INFO:irodori_openai_tts.app:irodori runtime: [runtime] decode_latent (sequential): 300.0 ms',
+      'INFO:irodori_openai_tts.app:irodori runtime: [runtime] silentcipher_watermark: 50.0 ms',
+      'INFO:irodori_openai_tts.app:irodori runtime: [runtime] total_to_decode: 0.480 s',
+      `INFO:irodori_openai_tts.app:speech synthesis completed: elapsed=0.49s audio_seconds=0.84 bytes=${bytes} seed=42`,
+    ];
+    const collector = new StageCollector();
+    log(100).forEach((l) => collector.add(l, 1000));
+    assert.equal(collector.find(101, 1000), null);
+    assert.equal(collector.find(100, 9000), null, '離れた時刻の同じ長さの音声とは結び付けない');
+    const stages = collector.find(100, 1005);
+    assert.deepEqual(splitSteps({ totalMs: 700, synthMs: 500, serverMs: 50, playMs: 30, stages }), {
+      server: 50, queue: 120, reference: 20, duration: 10, sample: 100, decode: 300, watermark: 50, other: 20, play: 30,
+    });
+    assert.deepEqual(splitSteps({ totalMs: 100, synthMs: 90, serverMs: 999, pauseMs: 999 }), { server: 10, synth: 90 }, '合計を超えない');
+
+    const entry = (steps, queued = false) => {
+      const totalMs = Object.values(steps).reduce((a, b) => a + b, 0);
+      return { steps, totalMs, queued, withinTarget: totalMs <= 1000 };
+    };
+    const slow = [entry({ sample: 100, decode: 1200 }), entry({ sample: 200, decode: 100 }), entry({ queue: 5000, sample: 100 }, true)];
+    const result = analyzeLatency(slow, { device: 'dgpu', codecDevice: 'cpu' });
+    assert.equal(result.initial.main, 'decode');
+    assert.match(result.initial.advice, /デコーダー実行デバイス/);
+    assert.equal(result.over.count, 1);
+    assert.equal(result.queued.main, 'queue');
+    assert.match(analyzeLatency([entry({ sample: 2000 })], { device: 'dgpu', fastModel: false }).initial.advice, /4ステップ/);
+
+    // 音声より後にログが届いても、次に見たときには内訳が入る
+    const sm = new EventEmitter();
+    Object.assign(sm, { state: 'starting', activeBackend: 'wsl3', effectiveDevice: 'dgpu', getBaseUrl: () => '' });
+    const cm = new ConfigManager({ pluginDir: path.join(tmpDir, 'steps'), initialData: {} });
+    const wav = makeDummyWav();
+    const ap = new AudioPlayer({
+      pluginDir: tmpDir, configManager: cm, serverManager: sm, logger: new RingLogger(20),
+      ttsClient: { async synthesize() { return { buffer: wav, synthMs: 500 }; } },
+    });
+    ap._playOnPc = async (buf, volume, started) => started();
+    ap.enqueue('起動中に届いた');
+    await new Promise((r) => setTimeout(r, 120));
+    sm.state = 'ready';
+    await new Promise((r) => setTimeout(r, 250));
+    ap.latencyHistory[0].totalMs += 500; // 模擬の合成は待たずに返るため、その分を足す
+    assert.ok(ap.getLatencyStats().last.steps.synth);
+    log(wav.length).forEach((l) => sm.emit('serverLine', l));
+    const { steps, main } = ap.getLatencyStats().last;
+    assert.equal(steps.decode, 300);
+    assert.equal(main, 'decode');
+    assert.ok(steps.server >= 100 && !steps.synth, JSON.stringify(steps));
+    for (const [checkpoint, slow] of [
+      ['Aratako/Irodori-TTS-v5-Small', true], ['Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only', true],
+      ['Aratako/Irodori-TTS-v5-Small-MF', false], ['dena-ai/Irodori-TTS-v5-Small-PDD-4step', false],
+    ]) {
+      sm.modelSetup = { checkpoint, codecDevice: 'cuda' };
+      ap.latencyHistory[0].timing.stages = { sample: 400 };
+      assert.equal(ap.getLatencyStats().analysis.initial.advice.includes('ステップ数の多い'), slow, checkpoint);
+    }
     ap.destroy();
   });
 

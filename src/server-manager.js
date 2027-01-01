@@ -890,6 +890,7 @@ class ServerManager extends EventEmitter {
           const line = rawLine.trim();
           if (!line) continue;
           this._inspectLogLine(line);
+          this.emit('serverLine', line);
           if (level === 'error') {
             this.logger.warn(`[TTS] ${line}`);
           } else {

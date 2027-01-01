@@ -252,27 +252,74 @@ function renderSacInfo(sacInfo) {
   ].join('');
 }
 
+// 内訳の棒の区分。細かい工程は、押したときの詳細で示す
+const STEP_GROUPS = [
+  ['wait', '待ち', ['server', 'pause', 'queue']],
+  ['prepare', '声の読み込み・長さの予測', ['reference', 'duration']],
+  ['sample', '音声の生成', ['sample', 'synth']],
+  ['decode', 'デコーダー', ['decode']],
+  ['watermark', '電子透かし', ['watermark']],
+  ['rest', '通信・再生の開始', ['other', 'play']],
+];
+let latencyKey = ''; // 変化がないときに描き直すと、開いた詳細が閉じてしまうため
+
+function stepBar(steps, labels) {
+  const text = Object.entries(steps).map(([k, ms]) => `${labels[k]} ${ms}ms`).join('\n');
+  const parts = STEP_GROUPS.map(([id, , keys]) => [id, keys.reduce((a, k) => a + (steps[k] || 0), 0)])
+    .filter(([, ms]) => ms > 0)
+    .map(([id, ms]) => `<i class="step-${id}" style="flex-grow:${ms}"></i>`).join('');
+  return `<span class="step-bar" role="img" title="${escapeHtml(text)}" aria-label="${escapeHtml(text)}">${parts}</span>`;
+}
+
+function stepList(steps, labels, total) {
+  return `<ul class="step-list">${Object.entries(steps).map(([k, ms]) =>
+    `<li><span>${escapeHtml(labels[k])}</span><span class="mono">${ms} ms（${total ? Math.round((ms * 100) / total) : 0}%）</span></li>`).join('')}</ul>`;
+}
+
+function latencyGroupHtml(title, group, labels, targetMs) {
+  if (!group) return '';
+  const fine = targetMs && group.avgTotalMs <= targetMs;
+  return `<div class="latency-group">
+    <div><strong>${title}</strong> <span class="muted small">${group.count}件・平均 ${group.avgTotalMs}ms・最大 ${group.maxTotalMs}ms</span></div>
+    ${stepBar(group.steps, labels)}
+    <p class="small">${fine ? '✅ 平均は目標の範囲内です。' : ''}いちばん長いのは<strong>「${escapeHtml(group.mainLabel)}」</strong>（全体の${group.mainShare}%）です。<span class="muted">${escapeHtml(group.advice)}</span></p>
+  </div>`;
+}
+
 function renderLatencyTable(lat) {
   const summary = $('latency-summary-text');
   const tbody = $('latency-table-body');
   if (!lat || !lat.count) {
+    latencyKey = '';
     summary.textContent = 'まだ計測データがありません（テスト読み上げで計測できます）';
+    $('latency-analysis').innerHTML = '';
+    $('latency-legend').innerHTML = '';
     tbody.innerHTML = '<tr><td colspan="5" class="muted">データなし</td></tr>';
     return;
   }
-  summary.textContent = `平均: ${lat.avgTotalMs}ms (合成平均 ${lat.avgSynthMs}ms) / 初動の${lat.targetMs}ms以内達成率: ${lat.withinTargetRate ?? '--'}%`;
-  const rows = [...(lat.recent || [])].reverse().map((r) => {
-    const t = new Date(r.at).toLocaleTimeString('ja-JP');
-    const judge = r.queued ? '順番待ち（対象外）' : r.withinTarget ? '✅ 1秒以内' : '⚠ 超過（軽量設定推奨）';
+  const key = JSON.stringify([lat.targetMs, lat.recent, lat.analysis]);
+  if (key === latencyKey) return;
+  latencyKey = key;
+
+  const labels = lat.stepLabels;
+  const { initial, over, queued } = lat.analysis;
+  summary.textContent = `直近${lat.count}件 / 待ちがないときの${lat.targetMs}ms以内達成率: ${lat.withinTargetRate ?? '--'}%`;
+  $('latency-analysis').innerHTML = latencyGroupHtml('待ちがなかったコメント', initial, labels, lat.targetMs)
+    + (over && over.count < initial.count ? latencyGroupHtml('そのうち、目標を超えたもの', over, labels, 0) : '')
+    + latencyGroupHtml('順番待ちをしたコメント', queued, labels, 0);
+  $('latency-legend').innerHTML = STEP_GROUPS.map(([id, label]) => `<span><i class="step-${id}"></i>${label}</span>`).join('');
+
+  const opened = new Set([...tbody.querySelectorAll('details[open]')].map((d) => d.dataset.at));
+  tbody.innerHTML = [...lat.recent].reverse().map((r) => {
+    const judge = r.queued ? '順番待ち（対象外）' : r.withinTarget ? '✅ 目標内' : `⚠ 超過（${escapeHtml(r.mainLabel)}）`;
     return `<tr>
-      <td class="mono">${t}</td>
+      <td class="mono">${new Date(r.at).toLocaleTimeString('ja-JP')}</td>
       <td>${escapeHtml(r.text)}</td>
-      <td class="mono">${r.synthMs} ms</td>
       <td class="mono"><strong>${r.totalMs} ms</strong></td>
+      <td><details data-at="${escapeHtml(r.at)}"${opened.has(r.at) ? ' open' : ''}><summary>${stepBar(r.steps, labels)}</summary>${stepList(r.steps, labels, r.totalMs)}</details></td>
       <td>${judge}</td>
     </tr>`;
-  });
-  tbody.innerHTML = rows.join('');
+  }).join('');
 }
 
 function renderHardware(hw) {

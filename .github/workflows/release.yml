@@ -126,7 +126,7 @@ jobs:
           2. ZIP のプロパティに「許可する」があれば、チェックを入れてから展開します。
           3. わんコメを終了し、\`install-to-onecomme.bat\` を実行します。
 
-          v1.1.0 以降をお使いの場合は、設定画面の「今すぐ更新」からも更新できます。更新後は、わんコメを再起動してください。
+          v1.1.0 以降をお使いの場合は、設定画面の「今すぐ更新」からも更新できます。1.2.1 以前から更新した場合は、わんコメを再起動してください。
 
           詳しくは、[README](https://github.com/${GITHUB_REPOSITORY}#readme) と[マニュアル](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/MANUAL.md)をご覧ください。
           EOF

@@ -600,16 +600,18 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>直近のレイテンシ履歴（目標: 1秒以内）</h2>
+            <h2>応答時間の解析</h2>
             <span class="muted small" id="latency-summary-text">まだ計測データがありません</span>
           </div>
+          <div id="latency-analysis"></div>
+          <div id="latency-legend" class="step-legend muted small"></div>
           <table class="data-table">
             <thead>
               <tr>
                 <th>時刻</th>
                 <th>テキスト</th>
-                <th>合成時間</th>
                 <th>合計（開始まで）</th>
+                <th style="width:38%">内訳（押すと詳細）</th>
                 <th>判定</th>
               </tr>
             </thead>

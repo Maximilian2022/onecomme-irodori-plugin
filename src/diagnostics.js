@@ -3,6 +3,7 @@
 const fs = require('fs');
 const os = require('os');
 const { PRIVATE_TEXT } = require('./utils');
+const { formatLatencyReport } = require('./latency');
 
 const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -60,6 +61,15 @@ function freeSpaceGb(dir) {
   return Math.round((s.bavail * s.bsize) / 1024 ** 3);
 }
 
+/** わんコメ本体の版。単体で動かしているときは空 */
+function oneCommeVersion() {
+  try {
+    return require('electron').app.getVersion();
+  } catch {
+    return '';
+  }
+}
+
 /**
  * 不具合の報告に添える記録を、1つのテキストにまとめる。
  * 壊れた環境でも使えるよう、取得できない項目があっても残りは出力する
@@ -90,6 +100,7 @@ async function buildDiagnosticsReport({
   const sections = [
     ['環境', () => ({
       plugin: version,
+      onecomme: oneCommeVersion(),
       update: updater ? (({ installed, previous, restartRequired, error }) => ({ installed, previous, restartRequired, error }))(updater.getStatus()) : null,
       os: `${os.version()} ${os.release()} ${os.arch()}`,
       cpu: (os.cpus()[0] || {}).model,
@@ -105,14 +116,13 @@ async function buildDiagnosticsReport({
     ['GPU', () => (hardwareDetector ? hardwareDetector.getCached() || hardwareDetector.detectHardware() : null)],
     ['Smart App Control と WSL 3', () => (sacDetector ? sacDetector.getCached() || sacDetector.detect() : null)],
     ['セットアップ（直近）', () => (wsl3SetupManager ? wsl3SetupManager.getLatestJob() : null)],
-    ['読み上げ', () => {
-      const latency = audioPlayer.getLatencyStats();
-      const strip = ({ text, ...rest }) => rest;
-      return {
-        queue: audioPlayer.getQueueInfo(),
-        latency: { ...latency, last: latency.last && strip(latency.last), recent: latency.recent.map(strip) },
-        voices: voiceList.map((v) => ({ ext: v.ext, size: v.size })),
-      };
+    ['読み上げ', () => ({
+      queue: audioPlayer.getQueueInfo(),
+      voices: voiceList.map((v) => ({ ext: v.ext, size: v.size })),
+    })],
+    ['応答時間の解析', () => {
+      const { targetMs, analysis, recent } = audioPlayer.getLatencyStats(Infinity);
+      return formatLatencyReport({ targetMs, analysis, entries: recent });
     }],
     ['設定', () => summarizeConfig(cfg)],
   ];

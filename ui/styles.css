@@ -640,3 +640,25 @@ code {
   .rule-head { display: none; }
   .rule-row { grid-template-columns: 1fr; margin-bottom: 14px; }
 }
+
+/* 応答時間の内訳。色は工程ごとに固定し、隣との境目は背景色の隙間で示す */
+.step-bar { display: flex; gap: 2px; width: 100%; height: 10px; }
+.step-bar i { min-width: 2px; flex: 1 1 0; }
+.step-bar i:first-child { border-radius: 3px 0 0 3px; }
+.step-bar i:last-child { border-radius: 0 3px 3px 0; }
+.step-bar i:only-child { border-radius: 3px; }
+.step-wait { background: #6b7890; }
+.step-prepare { background: #338ced; }
+.step-sample { background: #e76624; }
+.step-decode { background: #00a888; }
+.step-watermark { background: #d28e05; }
+.step-rest { background: #e24d8b; }
+.step-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 10px 0; }
+.step-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; }
+.step-list { list-style: none; margin: 6px 0 2px; padding: 0; }
+.step-list li { display: flex; justify-content: space-between; gap: 12px; }
+.latency-group { padding: 10px 12px; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 8px; }
+.latency-group .step-bar { margin: 8px 0; }
+.latency-group p { margin: 0; }
+.data-table details summary { cursor: pointer; list-style: none; padding: 5px 0; }
+.data-table details summary::-webkit-details-marker { display: none; }

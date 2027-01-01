@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { safeUnlink, resolvePowerShellExe, privateText } = require('./utils');
 const { preprocessText, splitForPlayback } = require('./tts-client');
+const { STEPS, StageCollector, splitSteps, mainStep, analyzeLatency } = require('./latency');
 
 // 待機が1件増えるごとの話速の上げ幅（急に変わって聞こえないよう、少しずつ上げる）
 const AUTO_SPEED_STEP = 0.05;
@@ -90,9 +91,16 @@ class AudioPlayer {
     this.playing = false;
     this.sseClients = new Set();
 
-    // レイテンシ計測履歴（直近20件）
+    // レイテンシ計測履歴（直近50件）と、その内訳
     this.latencyHistory = [];
-    this.maxHistory = 20;
+    this.maxHistory = 50;
+    this.stageCollector = new StageCollector();
+    if (serverManager && typeof serverManager.on === 'function') {
+      serverManager.on('serverLine', (line) => this.stageCollector.add(line));
+    }
+    this._serverReadyAt = 0; // 合成サーバーの起動待ちが、最後に終わった時刻
+    this._pausedTotalMs = 0;
+    this._pausedAt = 0;
 
     // 常駐PowerShell再生ワーカー
     this._psWorker = null;
@@ -135,11 +143,28 @@ class AudioPlayer {
     };
   }
 
+  /** これまでに一時停止していた時間の合計 */
+  _pausedMs() {
+    return this._pausedTotalMs + (this.paused ? Date.now() - this._pausedAt : 0);
+  }
+
+  /** 記録した1件の内訳を、合成サーバーのログと突き合わせて確定する（ログは音声より遅れて届くことがある） */
+  _resolveSteps(entry) {
+    const t = entry.timing;
+    if (!t.stages && t.audioBytes) t.stages = this.stageCollector.find(t.audioBytes, t.synthDoneAt);
+    const { timing, ...rest } = entry;
+    const steps = splitSteps({ ...t, totalMs: entry.totalMs, synthMs: entry.synthMs });
+    const main = mainStep(steps);
+    return { ...rest, steps, main, mainLabel: STEPS[main] || '' };
+  }
+
   /**
-   * 直近のレイテンシ統計を返す
+   * 直近のレイテンシ統計と、時間のかかっている工程を返す
+   * @param {number} [recentCount] 1件ごとの記録を返す件数
    */
-  getLatencyStats() {
-    const targetMs = Number(this.configManager.get().latencyTargetMs) || 1000;
+  getLatencyStats(recentCount = 10) {
+    const cfg = this.configManager.get();
+    const targetMs = Number(cfg.latencyTargetMs) || 1000;
     const count = this.latencyHistory.length;
     if (count === 0) {
       return {
@@ -150,9 +175,15 @@ class AudioPlayer {
         avgSynthMs: null,
         withinTargetRate: null,
         recent: [],
+        analysis: { initial: null, queued: null, over: null },
+        stepLabels: STEPS,
       };
     }
-    const last = this.latencyHistory[count - 1];
+    const entries = this.latencyHistory.map((x) => this._resolveSteps(x));
+    const last = entries[count - 1];
+    const sm = this.serverManager || {};
+    const backend = sm.activeBackend || '';
+    const model = backend === 'speech-cpp' ? cfg.server.speechModel : (sm.modelSetup?.checkpoint || cfg.server.hfCheckpoint);
     const sumTotal = this.latencyHistory.reduce((acc, x) => acc + x.totalMs, 0);
     const sumSynth = this.latencyHistory.reduce((acc, x) => acc + x.synthMs, 0);
     // 1秒目標は「待ち行列が空のときの初動」で評価する（連投の順番待ちは対象外）
@@ -166,24 +197,37 @@ class AudioPlayer {
       avgSynthMs: Math.round(sumSynth / count),
       initialCount: initial.length,
       withinTargetRate: initial.length > 0 ? Math.round((okCount / initial.length) * 100) : null,
-      recent: this.latencyHistory.slice(-10),
+      recent: entries.slice(-recentCount),
+      analysis: analyzeLatency(entries, {
+        device: sm.effectiveDevice || '',
+        codecDevice: sm.modelSetup?.codecDevice || '',
+        backend,
+        // 4ステップ以下のモデルは、名前に MF か PDD が入る。独自のモデルは判断できないため対象にしない
+        fastModel: !/v5(?:-small)?(?:-quantized.*)?$/i.test(model),
+        autoSpeed: cfg.autoSpeed,
+      }),
+      stepLabels: STEPS,
     };
   }
 
   /**
    * レイテンシ記録を追加する（テストからも利用可能）
    */
-  recordLatency({ synthMs, queueWaitMs, totalMs, text, queued = false }) {
+  recordLatency({ synthMs, queueWaitMs, totalMs, text, queued = false, timing = {} }) {
     const targetMs = Number(this.configManager.get().latencyTargetMs) || 1000;
     const entry = {
       at: new Date().toISOString(),
       text: String(text || '').slice(0, 30),
+      chars: String(text || '').length,
       synthMs: Math.round(synthMs),
       queueWaitMs: Math.round(queueWaitMs),
       totalMs: Math.round(totalMs),
       queued: Boolean(queued),
       withinTarget: totalMs <= targetMs,
+      timing,
     };
+    // ログが流れて突き合わせられなくなる前に、前の記録の内訳を確定しておく
+    this.latencyHistory.slice(-3).forEach((x) => this._resolveSteps(x));
     this.latencyHistory.push(entry);
     if (this.latencyHistory.length > this.maxHistory) {
       this.latencyHistory.splice(0, this.latencyHistory.length - this.maxHistory);
@@ -214,6 +258,7 @@ class AudioPlayer {
       text: cleaned,
       overrides,
       enqueuedAt: Date.now(),
+      pausedBase: this._pausedMs(),
       queued: this.paused || this.synthesizing || this.playing || this.pendingQueue.length + this.readyQueue.length > 0,
     });
 
@@ -242,6 +287,7 @@ class AudioPlayer {
    */
   pause() {
     if (this.paused) return;
+    this._pausedAt = Date.now();
     this.paused = true;
     if (this._current) {
       this._current.replay = true;
@@ -252,6 +298,7 @@ class AudioPlayer {
 
   resume() {
     if (!this.paused) return;
+    this._pausedTotalMs = this._pausedMs();
     this.paused = false;
     this.logger.info('読み上げを再開しました。');
     this._kickPlay();
@@ -322,6 +369,7 @@ class AudioPlayer {
         // サーバー起動中に届いたコメントは捨てずに、準備ができ次第読み上げる
         if (this.serverManager && (this.serverManager.state === 'starting' || this.serverManager.recovering)) {
           await new Promise((r) => setTimeout(r, 100));
+          this._serverReadyAt = Date.now();
           continue;
         }
         const cfg = this.configManager.get();
@@ -342,6 +390,7 @@ class AudioPlayer {
             contentType: result.contentType || 'audio/wav',
             synthMs: result.synthMs || 0,
             synthDoneAt: Date.now(),
+            serverMs: Math.max(0, this._serverReadyAt - item.enqueuedAt),
             playbackTarget: item.overrides.playbackTarget || cfg.playbackTarget || 'pc',
             volume: item.overrides.volume !== undefined ? Number(item.overrides.volume) : Number(cfg.volume),
           });
@@ -370,6 +419,7 @@ class AudioPlayer {
       while (this.readyQueue.length > 0 && !this.paused && !this._destroyed) {
         const item = this.readyQueue.shift();
         this._current = item;
+        const playFrom = Date.now();
         // 実際に音が出始めた時点で応答時間を記録する
         const markStarted = () => {
           if (item.recorded || item.continuation) return; // 応答時間は最初の区切りで評価する
@@ -381,6 +431,13 @@ class AudioPlayer {
             totalMs,
             text: item.text,
             queued: item.queued,
+            timing: {
+              audioBytes: item.buffer.length,
+              synthDoneAt: item.synthDoneAt,
+              serverMs: item.serverMs,
+              pauseMs: this._pausedMs() - item.pausedBase,
+              playMs: Date.now() - playFrom,
+            },
           });
         };
 
