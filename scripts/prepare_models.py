@@ -62,9 +62,13 @@ def prepare_tts(python: str, port: int) -> None:
         os.makedirs(env["NEO_CACHE_DIR"], exist_ok=True)
     hub = Path(env.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub"
 
+    # PDD 蒸留モデルは、専用の起動スクリプトを通す
+    pdd = "PDD-" in env.get("IRODORI_HF_CHECKPOINT", "")
+    server_module = [str(Path(__file__).with_name("irodori_server.py"))] if pdd else ["-m", "irodori_openai_tts"]
+
     report(5, "読み上げモデルを確認中...")
     server = subprocess.Popen(
-        [python, "-m", "irodori_openai_tts", "--host", "127.0.0.1", "--port", str(port)],
+        [python, *server_module, "--host", "127.0.0.1", "--port", str(port)],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
     )
     state = {"active": time.time(), "last": ""}

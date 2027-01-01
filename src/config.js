@@ -5,7 +5,14 @@ const path = require('path');
 const { deepMerge, clampNumber, ensureDir } = require('./utils');
 
 // デフォルト設定（ゲーム＋OBS配信中前提の低負荷・1秒以内レスポンス構成）
+const DEFAULT_CHECKPOINT = 'Aratako/Irodori-TTS-v5-Small-MF';
+const FAST_CODEC = 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder';
+const STANDARD_CODEC = 'Aratako/Semantic-DACVAE-Japanese-32dim';
+// デコーダーを GPU に置くと、普段は約0.3〜0.8GB、一時的に約2.7GB 多く使う。ゲームの分を残せる容量を目安にする
+const CODEC_GPU_MIN_MIB = 10000;
+
 const DEFAULT_CONFIG = {
+  settingsRevision: 1, // 保存済みの設定を新しい既定値へ移したかの目印（migrateConfig）
   enabled: true,
   integrationMode: 'plugin', // 'plugin' | 'openai_tts'
   playbackTarget: 'pc', // 'pc' | 'browser' | 'both'
@@ -35,8 +42,8 @@ const DEFAULT_CONFIG = {
     backend: 'auto', // 'auto' | 'wsl3' | 'irodori-server' | 'speech-cpp'
     computeDevice: 'auto', // 'auto' | 'dgpu' | 'igpu' | 'cpu'
     preferredDeviceName: '',
-    hfCheckpoint: 'Aratako/Irodori-TTS-v5-Small-MF',
-    codecRepo: 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder',
+    hfCheckpoint: DEFAULT_CHECKPOINT,
+    codecRepo: FAST_CODEC,
     speechModel: 'irodori-tts-v5-mf', // 'irodori-tts-v5-mf' | 'irodori-tts-v5-pdd4' | 'irodori-tts-v5-pdd2' | 'irodori-tts-v5'
     speechExePath: '', // 空なら <pluginDir>/runtime/speech-cpp/speech.exe
     wsl3Image: 'onecom-irodori:latest',
@@ -44,7 +51,7 @@ const DEFAULT_CONFIG = {
     wsl3HfVolume: 'onecom-irodori-hf',
     wsl3UseGpu: 'auto', // 'auto' | 'always' | 'never'
     modelDevice: 'auto', // 'auto' | 'cuda' | 'cpu'
-    codecDevice: 'cpu', // 'cpu'（超省VRAM・15.8ms高速デコード）| 'auto' | 'cuda'
+    codecDevice: 'auto', // 'auto'（VRAM に余裕があれば GPU）| 'cuda' | 'cpu'（VRAM 節約）
     modelPrecision: 'bf16', // 'bf16' | 'fp32'
     codecPrecision: 'fp32', // codecDevice==='cpu'時は強制fp32
     sdpaCudnn: '0', // 可変長コメントのcuDNN再構築遅延を回避
@@ -111,23 +118,79 @@ const STYLE_PRESETS = [
 const MODEL_PRESETS = [
   {
     id: 'v5-small-mf',
-    label: 'Irodori-TTS v5 Small MF（推奨・4ステップ超高速）',
+    label: 'v5 Small MF（標準・4ステップ）',
     hfCheckpoint: 'Aratako/Irodori-TTS-v5-Small-MF',
-    description: 'MeanFlow蒸留版。4ステップで超高速生成し、配信中のGPU負荷を最小化します。',
+    description: '4ステップで合成します。応答が速く、どの GPU でも使えます。',
+  },
+  {
+    id: 'v5-small-pdd4',
+    label: 'v5 Small PDD（4ステップ・読み間違いが少ない）',
+    hfCheckpoint: 'dena-ai/Irodori-TTS-v5-Small-PDD-4step',
+    description: 'DeNA による蒸留版です。配布元の評価では、MF より読み間違いが少なく、声の似かたは同程度です。初回に約5GBをダウンロードします。',
   },
   {
     id: 'v5-small-int8',
-    label: 'Irodori-TTS v5 Small INT8量子化（超省VRAM）',
+    label: 'v5 Small INT8（VRAM 節約・応答は遅め・NVIDIA 専用）',
     hfCheckpoint: 'Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only',
-    description: 'INT8量子化によりVRAM消費をさらに抑えるモデルです（通常RF）。',
+    description: 'MF より VRAM を約2GB 節約します。40ステップで合成するため、応答は遅くなります（RTX 5090 で約1秒）。',
   },
   {
     id: 'v5-small',
-    label: 'Irodori-TTS v5 Small（標準RF・高品質）',
+    label: 'v5 Small（40ステップ・高性能な GPU 向け）',
     hfCheckpoint: 'Aratako/Irodori-TTS-v5-Small',
-    description: '標準のRectified Flowモデル。VoiceDesign等の全機能に対応しますがMFより重めです。',
+    description: '蒸留していない元のモデルです。計算量が多いため、性能の高い NVIDIA GPU でお使いください。初回に約5GBをダウンロードします。',
   },
 ];
+
+// 音声デコーダーの選択肢
+const CODEC_PRESETS = [
+  {
+    id: 'fast',
+    label: 'Fast-Decoder（標準・24kHz）',
+    codecRepo: FAST_CODEC,
+    description: '軽く、どの GPU でも使えます。',
+  },
+  {
+    id: 'standard',
+    label: '標準デコーダー（48kHz・NVIDIA GPU 専用）',
+    codecRepo: STANDARD_CODEC,
+    description: '高い音域まで出力します。デコーダーを GPU で動かすため、VRAM を多く使います。初回に約0.4GBをダウンロードします。',
+  },
+];
+
+/** 起動に専用の処理が必要な PDD モデル（Irodori-TTS-Server 用）かどうか */
+function isPddCheckpoint(checkpoint) {
+  return /PDD-\d+step/i.test(String(checkpoint || ''));
+}
+
+/**
+ * 選ばれたモデルとデコーダーを、実際に使う GPU で動く組み合わせに決める
+ * @param {Object} server cfg.server
+ * @param {{ cuda?: boolean, igpu?: boolean, memoryMiB?: number }} gpu
+ * @returns {{ checkpoint: string, codecRepo: string, codecDevice: string, notes: string[] }}
+ */
+function resolveModelSetup(server = {}, { cuda = false, igpu = false, memoryMiB = 0 } = {}) {
+  const notes = [];
+  let checkpoint = server.hfCheckpoint || DEFAULT_CHECKPOINT;
+  let codecRepo = server.codecRepo || FAST_CODEC;
+  if (!cuda && /Small-Quantized/i.test(checkpoint)) {
+    checkpoint = DEFAULT_CHECKPOINT;
+    notes.push('INT8 モデルは NVIDIA GPU 専用のため、v5 Small MF を使います。');
+  }
+  const standard = codecRepo === STANDARD_CODEC;
+  let codecDevice = 'cpu';
+  if (igpu) {
+    codecDevice = 'xpu'; // デコーダーと電子透かしも iGPU に置くのが最速（CPU併用より0.1〜0.7秒短い）
+  } else if (cuda && (server.codecDevice === 'cuda'
+    || (server.codecDevice !== 'cpu' && (standard || memoryMiB >= CODEC_GPU_MIN_MIB)))) {
+    codecDevice = 'cuda';
+  }
+  if (standard && codecDevice !== 'cuda') {
+    codecRepo = FAST_CODEC;
+    notes.push('標準デコーダーは NVIDIA GPU で動かすときだけ使えるため、Fast-Decoder を使います。');
+  }
+  return { checkpoint, codecRepo, codecDevice, notes };
+}
 
 // speech.cpp（Vulkan iGPU / dGPU / CPU）用モデルプリセット
 const SPEECH_MODEL_PRESETS = [
@@ -198,9 +261,20 @@ function requiresServerRestart(prevCfg, nextCfg) {
  * @param {Object} raw
  * @returns {Object}
  */
+/**
+ * 以前の版で保存された設定を、新しい既定値へ一度だけ移す
+ */
+function migrateConfig(raw) {
+  if (!raw || typeof raw !== 'object' || raw.settingsRevision >= 1) return raw;
+  // v1.1.3 以前は既定値が CPU だった。自分で選んだ値と区別できないため、まとめて自動にする
+  if (raw.server?.codecDevice !== 'cpu') return raw;
+  return { ...raw, server: { ...raw.server, codecDevice: 'auto' } };
+}
+
 function normalizeConfig(raw) {
   const merged = deepMerge(DEFAULT_CONFIG, raw || {});
 
+  merged.settingsRevision = DEFAULT_CONFIG.settingsRevision;
   merged.enabled = Boolean(merged.enabled);
   merged.integrationMode = merged.integrationMode === 'openai_tts' ? 'openai_tts' : 'plugin';
   merged.playbackTarget = ['pc', 'browser', 'both'].includes(merged.playbackTarget)
@@ -244,7 +318,7 @@ function normalizeConfig(raw) {
   s.wsl3HfVolume = String(s.wsl3HfVolume || 'onecom-irodori-hf').trim().replace(/[^a-zA-Z0-9_.\-]/g, '-');
   s.wsl3UseGpu = ['auto', 'always', 'never'].includes(s.wsl3UseGpu) ? s.wsl3UseGpu : 'auto';
   s.modelDevice = ['auto', 'cuda', 'cpu'].includes(s.modelDevice) ? s.modelDevice : 'auto';
-  s.codecDevice = ['auto', 'cuda', 'cpu'].includes(s.codecDevice) ? s.codecDevice : 'cpu';
+  s.codecDevice = ['auto', 'cuda', 'cpu'].includes(s.codecDevice) ? s.codecDevice : 'auto';
   s.modelPrecision = ['bf16', 'fp32'].includes(s.modelPrecision) ? s.modelPrecision : 'bf16';
   s.codecPrecision = ['bf16', 'fp32'].includes(s.codecPrecision) ? s.codecPrecision : 'fp32';
   // CPU環境でbf16を指定するとエラー・低速化するためfp32を強制
@@ -306,7 +380,7 @@ class ConfigManager {
     } else if (initialData && typeof initialData === 'object') {
       raw = initialData;
     }
-    return normalizeConfig(raw);
+    return normalizeConfig(migrateConfig(raw));
   }
 
   get() {
@@ -352,10 +426,13 @@ module.exports = {
   DEFAULT_CONFIG,
   STYLE_PRESETS,
   MODEL_PRESETS,
+  CODEC_PRESETS,
   SPEECH_MODEL_PRESETS,
   normalizeConfig,
   requiresServerRestart,
   isFixedStepModel,
+  isPddCheckpoint,
+  resolveModelSetup,
   resolveWsl3Image,
   WSL3_BGM_MODEL_DIR,
   ConfigManager,

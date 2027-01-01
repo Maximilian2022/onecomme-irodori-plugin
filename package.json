@@ -1,6 +1,6 @@
 {
   "name": "onecom-irodori",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "description": "わんコメに届いた配信コメントを、登録した声で読み上げる Irodori-TTS プラグイン",
   "main": "plugin.js",
   "scripts": {

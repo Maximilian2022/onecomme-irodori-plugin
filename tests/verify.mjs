@@ -111,7 +111,7 @@ try {
     const cfg = cm.get();
     assert.equal(cfg.server.hfCheckpoint, 'Aratako/Irodori-TTS-v5-Small-MF');
     assert.equal(cfg.server.codecRepo, 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder');
-    assert.equal(cfg.server.codecDevice, 'cpu');
+    assert.equal(cfg.server.codecDevice, 'auto');
     assert.equal(cfg.server.codecPrecision, 'fp32');
     assert.equal(cfg.numSteps, 0);
     assert.equal(cfg.warmupOnStart, true);
@@ -187,12 +187,14 @@ try {
   });
 
   await test('GPU対応判定: AMD・GTX 10シリーズ以前では CUDA 版を避ける', () => {
-    const { isCudaGpu, isModernIntelIgpu, parseComputeCaps } = require('../src/hardware-detector.js');
+    const { isCudaGpu, isModernIntelIgpu, parseNvidiaInfo } = require('../src/hardware-detector.js');
     for (const name of ['NVIDIA GeForce RTX 5090', 'NVIDIA GeForce RTX 2060', 'NVIDIA GeForce GTX 1660 SUPER', 'NVIDIA TITAN RTX']) assert.ok(isCudaGpu({ name }), name);
     for (const name of ['NVIDIA GeForce GTX 1080 Ti', 'NVIDIA GeForce GTX 970', 'NVIDIA GeForce GT 1030', 'NVIDIA TITAN Xp', 'Quadro P2000', 'AMD Radeon RX 7900 XTX', 'Intel(R) Arc(TM) B580 Graphics']) assert.ok(!isCudaGpu({ name }), name);
     // nvidia-smi の値が取れたら、名前より優先する
     assert.equal(isCudaGpu({ name: 'NVIDIA GeForce RTX 5090', computeCap: 6.1 }), false);
-    assert.equal(parseComputeCaps('NVIDIA GeForce GTX 1080 Ti, 6.1\r\nNVIDIA GeForce RTX 5090, 12.0\r\n').get('NVIDIA GeForce GTX 1080 Ti'), 6.1);
+    const info = parseNvidiaInfo('NVIDIA GeForce GTX 1080 Ti, 6.1, 11264\r\nNVIDIA GeForce RTX 5090, 12.0, 32607\r\nNVIDIA Old, 7.5, [N/A]\r\n');
+    assert.deepEqual(info.get('NVIDIA GeForce GTX 1080 Ti'), { computeCap: 6.1, memoryMiB: 11264 });
+    assert.deepEqual(info.get('NVIDIA Old'), { computeCap: 7.5, memoryMiB: 0 });
     for (const name of ['Intel(R) Graphics', 'Intel(R) Arc(TM) Graphics', 'Intel(R) Arc(TM) 140V GPU (16GB)']) assert.ok(isModernIntelIgpu({ name }), name);
     for (const name of ['Intel(R) UHD Graphics 630', 'Intel(R) Iris(R) Xe Graphics', 'AMD Radeon(TM) Graphics']) assert.ok(!isModernIntelIgpu({ name }), name);
 
@@ -711,6 +713,50 @@ try {
     assert.deepEqual(fs.readdirSync(path.join(dir, 'runtime', 'voice-input')), []);
     assert.ok(fs.existsSync(path.join(dir, 'voices', 'me.wav')));
     assert.equal(removeStaleAudio(path.join(dir, 'none'), path.join(dir, 'none')), 0);
+  });
+
+  await test('モデルとデコーダー: GPU に合う組み合わせ・PDD の起動・設定の移行', () => {
+    const { resolveModelSetup, MODEL_PRESETS, CODEC_PRESETS } = require('../src/config.js');
+    const model = (id) => MODEL_PRESETS.find((m) => m.id === id).hfCheckpoint;
+    const codec = (id) => CODEC_PRESETS.find((m) => m.id === id).codecRepo;
+    const setup = (server, gpu) => {
+      const r = resolveModelSetup({ codecRepo: codec('fast'), codecDevice: 'auto', ...server }, gpu);
+      return [r.codecRepo === codec('standard') ? 'standard' : 'fast', r.codecDevice, r.notes.length].join();
+    };
+    const big = { cuda: true, memoryMiB: 32607 };
+    const small = { cuda: true, memoryMiB: 8188 };
+    assert.equal(setup({}, big), 'fast,cuda,0');
+    assert.equal(setup({}, small), 'fast,cpu,0');
+    assert.equal(setup({ codecDevice: 'cuda' }, small), 'fast,cuda,0');
+    assert.equal(setup({ codecDevice: 'cpu' }, big), 'fast,cpu,0');
+    assert.equal(setup({ codecDevice: 'cuda' }, {}), 'fast,cpu,0');
+    assert.equal(setup({ codecRepo: codec('standard') }, small), 'standard,cuda,0');
+    assert.equal(setup({ codecRepo: codec('standard') }, { igpu: true }), 'fast,xpu,1');
+    assert.equal(setup({ codecRepo: codec('standard'), codecDevice: 'cpu' }, big), 'fast,cpu,1');
+    assert.equal(resolveModelSetup({ hfCheckpoint: model('v5-small-int8') }, { igpu: true }).checkpoint, model('v5-small-mf'));
+    assert.equal(resolveModelSetup({ hfCheckpoint: model('v5-small-int8') }, big).checkpoint, model('v5-small-int8'));
+
+    const dir = path.join(tmpDir, 'models');
+    const cm = new ConfigManager({ pluginDir: dir, initialData: { server: { backend: 'wsl3', hfCheckpoint: model('v5-small-pdd4') } } });
+    const sm = new ServerManager({ pluginDir: dir, configManager: cm, logger: new RingLogger(20) });
+    const hw = { dgpus: [{ name: 'NVIDIA GeForce RTX 5090', memoryMiB: 32607 }], igpus: [], vulkanDevices: [] };
+    const wsl3 = { sac: { state: 'on' }, wsl3: { available: true, wslcPath: 'wslc.exe', imageBuilt: true } };
+    const plan = sm.resolveExecutionPlan(cm.get(), hw, { installed: false }, wsl3);
+    assert.ok(plan.args.includes('IRODORI_CODEC_DEVICE=cuda'));
+    assert.ok(plan.args.some((a) => a.endsWith('scripts:/app/plugin-scripts')));
+    assert.equal(plan.args[plan.args.indexOf('onecom-irodori:latest') + 1], '/app/plugin-scripts/irodori_server.py');
+    const prepare = sm.buildWsl3RunArgs(cm.get(), hw, true, true);
+    assert.equal(prepare.at(-1), '/app/plugin-scripts/prepare_models.py');
+    assert.equal(prepare.filter((a) => a === '--entrypoint').length, 1);
+    const native = cm.update({ server: { backend: 'irodori-server' } }).config;
+    const nativePlan = sm.resolveExecutionPlan(native, hw, { installed: true });
+    assert.ok(nativePlan.args[0].endsWith('irodori_server.py') && !nativePlan.args.includes('-m'));
+    assert.equal(nativePlan.env.IRODORI_CODEC_DEVICE, 'cuda');
+
+    const saved = (data) => new ConfigManager({ pluginDir: path.join(dir, 'x'), initialData: data }).get().server.codecDevice;
+    assert.equal(saved({ server: { codecDevice: 'cpu' } }), 'auto');
+    assert.equal(saved({ server: { codecDevice: 'cuda' } }), 'cuda');
+    assert.equal(saved({ settingsRevision: 1, server: { codecDevice: 'cpu' } }), 'cpu');
   });
 
   await test('まっさらな PC: PowerShell 7 の検出と WSL 3 の導入', async () => {

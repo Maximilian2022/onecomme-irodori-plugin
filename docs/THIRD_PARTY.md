@@ -7,7 +7,10 @@
 | [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) | 音声合成 | MIT |
 | [Irodori-TTS-Server](https://github.com/Aratako/Irodori-TTS-Server) | 音声合成サーバー | MIT |
 | [Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) | 音声合成モデル | MIT |
+| [Irodori-TTS-v5-Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)、[同 Quantized](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-Quantized) | 音声合成モデル（選んだ場合） | MIT |
+| [Irodori-TTS-v5-Small-PDD-4step](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-4step) | 音声合成モデル（選んだ場合）。[起動処理](../scripts/irodori_server.py)は配布元の例をもとにしています | MIT |
 | [Semantic-DACVAE-Japanese-32dim-Fast-Decoder](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder) | 音声デコーダー | MIT |
+| [Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim) | 音声デコーダー（選んだ場合） | MIT |
 | [speech.cpp](https://github.com/nyosegawa/speech.cpp) | Vulkan / CPU での音声合成 | MIT |
 | [SilentCipher](https://github.com/sony/silentcipher) | 合成音声への電子透かし | MIT |
 | [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) | BGM・雑音の除去 | MIT |

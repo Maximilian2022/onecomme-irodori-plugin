@@ -67,26 +67,26 @@ function isModernIntelIgpu(gpu) {
 }
 
 /**
- * `nvidia-smi` の "名前, Compute Capability" 出力を読む純粋関数
- * @returns {Map<string, number>}
+ * `nvidia-smi` の "名前, Compute Capability, 総メモリ(MiB)" 出力を読む純粋関数
+ * @returns {Map<string, { computeCap: number, memoryMiB: number }>}
  */
-function parseComputeCaps(stdout) {
-  const caps = new Map();
+function parseNvidiaInfo(stdout) {
+  const info = new Map();
   for (const line of String(stdout || '').split(/\r?\n/)) {
-    const m = line.match(/^(.+),\s*(\d+\.\d+)\s*$/);
-    if (m) caps.set(m[1].trim(), Number(m[2]));
+    const m = line.match(/^(.+?),\s*(\d+\.\d+)\s*(?:,\s*(\d+))?/);
+    if (m) info.set(m[1].trim(), { computeCap: Number(m[2]), memoryMiB: Number(m[3]) || 0 });
   }
-  return caps;
+  return info;
 }
 
-function queryComputeCaps() {
+function queryNvidiaInfo() {
   return new Promise((resolve) => {
     if (process.platform !== 'win32') {
       resolve(new Map());
       return;
     }
-    safeExecFile('nvidia-smi', ['--query-gpu=name,compute_cap', '--format=csv,noheader'],
-      { timeout: 5000, windowsHide: true }, (err, stdout) => resolve(parseComputeCaps(err ? '' : stdout)));
+    safeExecFile('nvidia-smi', ['--query-gpu=name,compute_cap,memory.total', '--format=csv,noheader,nounits'],
+      { timeout: 5000, windowsHide: true }, (err, stdout) => resolve(parseNvidiaInfo(err ? '' : stdout)));
   });
 }
 
@@ -309,14 +309,14 @@ class HardwareDetector {
       return this._cache;
     }
 
-    const [winHw, computeCaps, vulkanDevices] = await Promise.all([
+    const [winHw, nvidiaInfo, vulkanDevices] = await Promise.all([
       queryWindowsHardware(),
-      queryComputeCaps(),
+      queryNvidiaInfo(),
       querySpeechDevices(speechExePath),
     ]);
 
     for (const gpu of winHw.dgpus) {
-      if (computeCaps.has(gpu.name)) gpu.computeCap = computeCaps.get(gpu.name);
+      Object.assign(gpu, nvidiaInfo.get(gpu.name));
     }
 
     const result = {
@@ -340,7 +340,7 @@ module.exports = {
   classifyGpu,
   isCudaGpu,
   isModernIntelIgpu,
-  parseComputeCaps,
+  parseNvidiaInfo,
   parseSpeechDevicesOutput,
   selectVulkanDevice,
   buildRecommendation,

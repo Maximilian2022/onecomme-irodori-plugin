@@ -319,7 +319,15 @@ function renderDiagnostics(install, srv, sacInfo) {
   ].join('');
 }
 
+let modelPresets = [];
+let codecPresets = [];
+
 function populateModelSelects(presets) {
+  modelPresets = presets.models || [];
+  codecPresets = presets.codecs || [];
+  $('cfg-codec-repo').innerHTML = codecPresets
+    .map((m) => `<option value="${escapeHtml(m.codecRepo)}">${escapeHtml(m.label)}</option>`)
+    .join('');
   $('cfg-hf-checkpoint').innerHTML = (presets.models || [])
     .map((m) => `<option value="${escapeHtml(m.hfCheckpoint)}">${escapeHtml(m.label)}</option>`)
     .join('');
@@ -327,6 +335,30 @@ function populateModelSelects(presets) {
     .map((m) => `<option value="${escapeHtml(m.model)}">${escapeHtml(m.label)}</option>`)
     .join('');
 }
+
+// 一覧にない値（設定ファイルで指定したモデルなど）も、消さずに選択肢へ加える
+function setSelectValue(id, value) {
+  const el = $(id);
+  if (![...el.options].some((o) => o.value === value)) el.add(new Option(`カスタム: ${value}`, value));
+  el.value = value;
+}
+
+// 選んだモデルの説明を出し、使えない組み合わせを選べないようにする
+function updateModelHints() {
+  const device = document.querySelector('input[name="computeDevice"]:checked')?.value || 'auto';
+  const standard = codecPresets.find((m) => m.id === 'standard')?.codecRepo;
+  const noStandard = ['igpu', 'cpu'].includes(device) || $('cfg-codec-device').value === 'cpu';
+  for (const option of $('cfg-codec-repo').options) {
+    if (option.value === standard) option.disabled = noStandard;
+  }
+  if (noStandard && $('cfg-codec-repo').value === standard) {
+    $('cfg-codec-repo').value = 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder';
+  }
+  $('desc-hf-checkpoint').textContent = modelPresets.find((m) => m.hfCheckpoint === $('cfg-hf-checkpoint').value)?.description || '';
+  $('desc-codec-repo').textContent = codecPresets.find((m) => m.codecRepo === $('cfg-codec-repo').value)?.description || '';
+}
+document.querySelectorAll('input[name="computeDevice"], #cfg-hf-checkpoint, #cfg-codec-repo, #cfg-codec-device')
+  .forEach((el) => el.addEventListener('change', updateModelHints));
 
 function renderStylePresets() {
   const wrap = $('style-presets');
@@ -392,15 +424,16 @@ function applyConfigToForm(cfg) {
 
   $('cfg-backend').value = s.backend || 'auto';
   $('cfg-preferred-device').value = s.preferredDeviceName || '';
-  $('cfg-hf-checkpoint').value = s.hfCheckpoint || 'Aratako/Irodori-TTS-v5-Small-MF';
+  setSelectValue('cfg-hf-checkpoint', s.hfCheckpoint || 'Aratako/Irodori-TTS-v5-Small-MF');
   $('cfg-speech-model').value = s.speechModel || 'irodori-tts-v5-mf';
-  $('cfg-codec-repo').value = s.codecRepo || 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder';
+  setSelectValue('cfg-codec-repo', s.codecRepo || 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder');
   $('cfg-num-steps').value = cfg.numSteps || 0;
-  $('cfg-codec-device').value = s.codecDevice || 'cpu';
+  $('cfg-codec-device').value = s.codecDevice || 'auto';
   $('cfg-model-precision').value = s.modelPrecision || 'bf16';
   $('cfg-empty-cache').value = s.emptyCacheInterval ?? 5;
   $('cfg-sdpa-cudnn-off').checked = s.sdpaCudnn !== '1';
   $('cfg-preload').checked = s.preload !== false;
+  updateModelHints();
 }
 
 $('cfg-speed').addEventListener('input', (e) => {
@@ -918,11 +951,12 @@ $('preset-wsl3').addEventListener('click', () => {
   document.querySelector('input[name="computeDevice"][value="auto"]').checked = true;
   $('cfg-hf-checkpoint').value = 'Aratako/Irodori-TTS-v5-Small-MF';
   $('cfg-codec-repo').value = 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder';
-  $('cfg-codec-device').value = 'cpu';
+  $('cfg-codec-device').value = 'auto';
   $('cfg-model-precision').value = 'bf16';
   $('cfg-sdpa-cudnn-off').checked = true;
   $('cfg-preload').checked = true;
   $('cfg-num-steps').value = 0;
+  updateModelHints();
   showToast('WSL 3 プリセットを適用しました（未構築なら上の「自動セットアップ」を押してください）');
 });
 $('preset-igpu').addEventListener('click', () => {
@@ -934,6 +968,7 @@ $('preset-igpu').addEventListener('click', () => {
   $('cfg-speech-model').value = 'irodori-tts-v5-mf';
   $('cfg-model-precision').value = 'bf16';
   $('cfg-num-steps').value = 0;
+  updateModelHints();
   showToast('iGPU プリセットを適用しました。SAC有効のPCは、先に上の「自動セットアップ」で Intel iGPU 版を構築してください');
 });
 $('preset-dgpu').addEventListener('click', () => {
@@ -941,18 +976,20 @@ $('preset-dgpu').addEventListener('click', () => {
   $('cfg-backend').value = 'irodori-server';
   $('cfg-hf-checkpoint').value = 'Aratako/Irodori-TTS-v5-Small-MF';
   $('cfg-codec-repo').value = 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder';
-  $('cfg-codec-device').value = 'cpu';
+  $('cfg-codec-device').value = 'auto';
   $('cfg-model-precision').value = 'bf16';
   $('cfg-sdpa-cudnn-off').checked = true;
   $('cfg-preload').checked = true;
   $('cfg-num-steps').value = 0;
-  showToast('dGPU 最速1秒以内プリセットを適用しました（「保存してサーバー再起動」で反映）');
+  updateModelHints();
+  showToast('応答優先プリセットを適用しました（「保存してサーバー再起動」で反映）');
 });
 $('preset-cpu').addEventListener('click', () => {
   document.querySelector('input[name="computeDevice"][value="cpu"]').checked = true;
   $('cfg-backend').value = 'auto';
   $('cfg-speech-model').value = 'irodori-tts-v5-pdd2';
   $('cfg-num-steps').value = 0;
+  updateModelHints();
   showToast('CPU軽量プリセットを適用しました');
 });
 

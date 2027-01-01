@@ -7,7 +7,7 @@ const { EventEmitter } = require('events');
 const { ensureDir, safeUnlink } = require('./utils');
 const { selectVulkanDevice } = require('./hardware-detector');
 const { detectSacBlockError, detectSacExitCode, resolveWslcPath } = require('./sac-detector');
-const { isFixedStepModel, resolveWsl3Image, WSL3_BGM_MODEL_DIR } = require('./config');
+const { isFixedStepModel, isPddCheckpoint, resolveModelSetup, resolveWsl3Image, WSL3_BGM_MODEL_DIR } = require('./config');
 const { isCudaGpu } = require('./hardware-detector');
 
 // ログが途絶えてから起動失敗とみなすまでの時間（モデル取得中は長めに待つ）
@@ -57,6 +57,7 @@ class ServerManager extends EventEmitter {
     this.effectiveDevice = 'dgpu';
     this.deviceReason = '';
     this.fallbackUsed = false;
+    this.modelSetup = null;
     this.warmedUp = false;
     this.warmupMs = null;
 
@@ -174,11 +175,23 @@ class ServerManager extends EventEmitter {
     };
   }
 
-  buildEnv(cfg = this.configManager.get(), baseEnv = process.env, modelDeviceOverride = null) {
+  /**
+   * 使う GPU に合わせて、モデルとデコーダーの組み合わせを決める
+   */
+  _modelSetup(cfg, hw, { useGpu, igpu = false }) {
+    const gpus = ((hw || this.hardwareDetector?.getCached())?.dgpus || []).filter(isCudaGpu);
+    return resolveModelSetup(cfg.server, {
+      cuda: useGpu && !igpu,
+      igpu: useGpu && igpu,
+      memoryMiB: Math.max(0, ...gpus.map((gpu) => gpu.memoryMiB || 0)),
+    });
+  }
+
+  buildEnv(cfg = this.configManager.get(), baseEnv = process.env, modelDeviceOverride = null, hw = null) {
     const env = { ...baseEnv };
     const s = cfg.server || {};
-    const codecDevice = ['auto', 'cuda', 'cpu'].includes(s.codecDevice) ? s.codecDevice : 'cpu';
     const rawModelDevice = modelDeviceOverride || (['auto', 'cuda', 'cpu'].includes(s.modelDevice) ? s.modelDevice : 'auto');
+    const { checkpoint, codecRepo, codecDevice } = this._modelSetup(cfg, hw, { useGpu: rawModelDevice === 'cuda' });
     const codecPrecision = codecDevice === 'cpu' ? 'fp32' : (s.codecPrecision || 'fp32');
     const modelPrecision = rawModelDevice === 'cpu' ? 'fp32' : (s.modelPrecision || 'bf16');
 
@@ -186,8 +199,8 @@ class ServerManager extends EventEmitter {
     env.PYTHONIOENCODING = 'utf-8';
     env.IRODORI_HOST = cfg.ttsHost || '127.0.0.1';
     env.IRODORI_PORT = String(cfg.ttsPort || 18088);
-    env.IRODORI_HF_CHECKPOINT = s.hfCheckpoint || 'Aratako/Irodori-TTS-v5-Small-MF';
-    env.IRODORI_CODEC_REPO = s.codecRepo || 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder';
+    env.IRODORI_HF_CHECKPOINT = checkpoint;
+    env.IRODORI_CODEC_REPO = codecRepo;
     env.IRODORI_MODEL_NAME = 'irodori-tts';
     env.IRODORI_MODEL_DEVICE = rawModelDevice;
     env.IRODORI_CODEC_DEVICE = codecDevice;
@@ -227,10 +240,8 @@ class ServerManager extends EventEmitter {
     const host = cfg.ttsHost || '127.0.0.1';
     const port = cfg.ttsPort || 18088;
 
-    // iGPU ではデコーダーと電子透かしも iGPU に置くのが最速（CPU併用より0.1〜0.7秒短い）
-    const codecDevice = useIgpu
-      ? 'xpu'
-      : (['auto', 'cuda', 'cpu'].includes(s.codecDevice) ? s.codecDevice : 'cpu');
+    const { checkpoint, codecRepo, codecDevice } = this._modelSetup(cfg, hw, { useGpu, igpu: useIgpu });
+    const pdd = isPddCheckpoint(checkpoint);
     const modelDevice = useIgpu ? 'xpu' : (useGpu ? (s.modelDevice === 'cpu' ? 'cpu' : 'auto') : 'cpu');
     const codecPrecision = codecDevice === 'cpu' ? 'fp32' : (s.codecPrecision || 'fp32');
     const modelPrecision = modelDevice === 'cpu' ? 'fp32' : (s.modelPrecision || 'bf16');
@@ -239,8 +250,8 @@ class ServerManager extends EventEmitter {
     if (useGpu) {
       args.push('--gpus', 'all');
     }
+    if (prepare || pdd) args.push('-v', `${path.join(this.pluginDir, 'scripts')}:/app/plugin-scripts`);
     if (prepare) {
-      args.push('-v', `${path.join(this.pluginDir, 'scripts')}:/app/plugin-scripts`);
       args.push('-e', `AUDIO_SEPARATOR_MODEL_DIR=${WSL3_BGM_MODEL_DIR}`);
     } else {
       args.push('-p', `${host}:${port}:8088`);
@@ -252,8 +263,8 @@ class ServerManager extends EventEmitter {
       IRODORI_HOST: '0.0.0.0',
       IRODORI_PORT: '8088',
       IRODORI_VOICES_DIR: '/app/voices',
-      IRODORI_HF_CHECKPOINT: s.hfCheckpoint || 'Aratako/Irodori-TTS-v5-Small-MF',
-      IRODORI_CODEC_REPO: s.codecRepo || 'Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder',
+      IRODORI_HF_CHECKPOINT: checkpoint,
+      IRODORI_CODEC_REPO: codecRepo,
       IRODORI_MODEL_NAME: 'irodori-tts',
       IRODORI_MODEL_DEVICE: modelDevice,
       IRODORI_CODEC_DEVICE: codecDevice,
@@ -277,9 +288,10 @@ class ServerManager extends EventEmitter {
     for (const [k, v] of Object.entries(envPairs)) {
       args.push('-e', `${k}=${v}`);
     }
-    if (prepare) args.push('--entrypoint', 'python3');
+    if (prepare || pdd) args.push('--entrypoint', 'python3');
     args.push(imageName);
     if (prepare) args.push('/app/plugin-scripts/prepare_models.py');
+    else if (pdd) args.push('/app/plugin-scripts/irodori_server.py', '--host', '0.0.0.0', '--port', '8088');
     return args;
   }
 
@@ -398,6 +410,7 @@ class ServerManager extends EventEmitter {
           : `WSL 3 コンテナ (wslc.exe / ${useGpu ? gpuLabel : 'CPU'}・SAC完全対応) で起動します。`,
         command: wslcPath,
         args: this.buildWsl3RunArgs(cfg, hardware, useGpu),
+        modelSetup: this._modelSetup(cfg, hardware, { useGpu, igpu: effectiveDevice === 'igpu' }),
         cwd: this.pluginDir,
         env: { ...process.env },
       };
@@ -416,7 +429,7 @@ class ServerManager extends EventEmitter {
         deviceReason = `${unsupportedDgpu} は CUDA 版に対応していないため、speech.cpp (Vulkan) を自動選択しました。`;
       } else if (hasCuda && install.installed) {
         effectiveDevice = 'dgpu';
-        deviceReason = `dGPU (${hardware.dgpus[0].name}) と Irodori-TTS-Server を自動選択しました（Fast-Decoder CPU併用）。`;
+        deviceReason = `dGPU (${hardware.dgpus[0].name}) と Irodori-TTS-Server を自動選択しました。`;
       } else if (install.speechCppInstalled && hasIgpu) {
         effectiveDevice = 'igpu';
         deviceReason = `iGPU (${hardware.igpus[0].name}) と speech.cpp (Vulkan) を自動選択しました。`;
@@ -463,7 +476,7 @@ class ServerManager extends EventEmitter {
         deviceReason = `${unsupportedDgpu} は CUDA 版に対応していないため、CPU で動作させます。speech.cpp (Vulkan) なら GPU を使えます。`;
       } else if (install.installed) {
         activeBackend = 'irodori-server';
-        deviceReason = deviceReason || `dGPU (${hasDgpu ? hardware.dgpus[0].name : 'CUDA'}) を Irodori-TTS-Server で使用します（Fast-Decoder は CPU 実行で省VRAM）。`;
+        deviceReason = deviceReason || `dGPU (${hasDgpu ? hardware.dgpus[0].name : 'CUDA'}) を Irodori-TTS-Server で使用します。`;
       } else if (install.speechCppInstalled) {
         activeBackend = 'speech-cpp';
         deviceReason = deviceReason || 'Irodori-TTS-Server 未導入のため speech.cpp (Vulkan dGPU) を使用します。';
@@ -535,7 +548,12 @@ class ServerManager extends EventEmitter {
       ? (installOverride.installed ? { command: 'python', args: ['-m', 'irodori_openai_tts'], cwd: installOverride.serverDir || this.getServerDir(cfg) } : null)
       : this.resolveIrodoriLaunch(cfg);
     const modelDeviceOverride = effectiveDevice === 'cpu' ? 'cpu' : (effectiveDevice === 'dgpu' ? 'cuda' : s.modelDevice);
-    const env = this.buildEnv(cfg, process.env, modelDeviceOverride);
+    const env = this.buildEnv(cfg, process.env, modelDeviceOverride, hardware);
+    const modelSetup = this._modelSetup(cfg, hardware, { useGpu: effectiveDevice === 'dgpu' });
+    const launchArgs = launch ? [...launch.args] : [];
+    if (isPddCheckpoint(modelSetup.checkpoint) && launchArgs.includes('-m')) {
+      launchArgs.splice(launchArgs.indexOf('-m'), 2, path.join(this.pluginDir, 'scripts', 'irodori_server.py'));
+    }
 
     return {
       activeBackend: 'irodori-server',
@@ -543,7 +561,8 @@ class ServerManager extends EventEmitter {
       fallbackUsed,
       deviceReason,
       command: launch ? launch.command : null,
-      args: launch ? launch.args : [],
+      args: launchArgs,
+      modelSetup,
       cwd: launch ? launch.cwd : this.getServerDir(cfg),
       env,
     };
@@ -571,8 +590,9 @@ class ServerManager extends EventEmitter {
       fallbackUsed: this.fallbackUsed,
       warmedUp: this.warmedUp,
       warmupMs: this.warmupMs,
-      model: this.activeBackend === 'speech-cpp' ? cfg.server.speechModel : cfg.server.hfCheckpoint,
-      codecRepo: this.activeBackend === 'speech-cpp' ? 'GGUF内蔵コーデック' : cfg.server.codecRepo,
+      model: this.activeBackend === 'speech-cpp' ? cfg.server.speechModel : (this.modelSetup?.checkpoint || cfg.server.hfCheckpoint),
+      codecRepo: this.activeBackend === 'speech-cpp' ? 'GGUF内蔵コーデック' : (this.modelSetup?.codecRepo || cfg.server.codecRepo),
+      codecDevice: this.modelSetup?.codecDevice || '',
       install: this.getInstallInfo(cfg),
       hardware: this.hardwareDetector ? this.hardwareDetector.getCached() : null,
       sac: this.sacDetector ? this.sacDetector.getCached() : null,
@@ -766,6 +786,8 @@ class ServerManager extends EventEmitter {
     this.effectiveDevice = plan.effectiveDevice;
     this.deviceReason = plan.deviceReason;
     this.fallbackUsed = plan.fallbackUsed;
+    this.modelSetup = plan.modelSetup || null;
+    for (const note of plan.modelSetup?.notes || []) this.logger.warn(note);
     this.sacBlocked = false;
     this.sacBlockDetail = null;
     this.warmedUp = false;

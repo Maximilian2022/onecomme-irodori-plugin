@@ -4,7 +4,7 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { URL } = require('url');
-const { STYLE_PRESETS, MODEL_PRESETS, SPEECH_MODEL_PRESETS, resolveWsl3Image } = require('./config');
+const { STYLE_PRESETS, MODEL_PRESETS, CODEC_PRESETS, SPEECH_MODEL_PRESETS, resolveWsl3Image } = require('./config');
 const { sanitizeVoiceId } = require('./utils');
 
 const MAX_JSON_BODY = 20 * 1024 * 1024;
@@ -377,6 +377,7 @@ class WebServer {
         presets: {
           styles: STYLE_PRESETS,
           models: MODEL_PRESETS,
+          codecs: CODEC_PRESETS,
           speechModels: SPEECH_MODEL_PRESETS,
         },
         urls: {

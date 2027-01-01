@@ -376,7 +376,7 @@
           <div class="preset-buttons">
             <button class="btn btn-primary" id="preset-wsl3">🛡️ SAC完全対応・WSL 3 モード（推奨）</button>
             <button class="btn" id="preset-igpu">🎮 ゲーム優先（iGPU・ゲーム用GPUを使わない）</button>
-            <button class="btn" id="preset-dgpu">⚡ 最速1秒以内（dGPU + Fast-Decoder CPU）</button>
+            <button class="btn" id="preset-dgpu">⚡ 応答の速さを優先（dGPU）</button>
             <button class="btn" id="preset-cpu">💻 CPU のみ（省電力）</button>
           </div>
         </div>
@@ -398,7 +398,7 @@
               <input type="radio" name="computeDevice" value="dgpu" />
               <div>
                 <strong>dGPU（専用GPU）</strong>
-                <p class="muted small" id="desc-dgpu">最も高速（1秒以内に余裕）。Fast-DecoderはCPUで省VRAM運用。</p>
+                <p class="muted small" id="desc-dgpu">専用GPUで合成します。応答の速さを優先する場合に向いています。</p>
               </div>
             </label>
             <label class="radio-card">
@@ -443,6 +443,7 @@
             <label class="field">
               <span>Irodori-TTS-Server 用モデル</span>
               <select id="cfg-hf-checkpoint"></select>
+              <span class="muted small" id="desc-hf-checkpoint" style="display:block;margin-bottom:10px"></span>
             </label>
             <label class="field">
               <span>speech.cpp（Vulkan/CPU）用モデル</span>
@@ -453,7 +454,8 @@
           <div class="row-2">
             <label class="field">
               <span>音声デコーダー（Irodori-TTS-Server）</span>
-              <input type="text" id="cfg-codec-repo" value="Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder" />
+              <select id="cfg-codec-repo"></select>
+              <span class="muted small" id="desc-codec-repo" style="display:block;margin-bottom:10px"></span>
             </label>
             <label class="field">
               <span>推論ステップ数（0＝モデル自動: MFは4ステップ）</span>
@@ -465,9 +467,9 @@
             <label class="field">
               <span>デコーダー実行デバイス</span>
               <select id="cfg-codec-device">
-                <option value="cpu">CPU（省VRAM・推奨）</option>
-                <option value="auto">自動</option>
-                <option value="cuda">CUDA（GPU）</option>
+                <option value="auto">自動（VRAM 10GB 以上なら GPU）</option>
+                <option value="cuda">NVIDIA GPU（応答が速い）</option>
+                <option value="cpu">CPU（VRAM 節約・応答は遅め）</option>
               </select>
             </label>
             <label class="field">
