@@ -30,6 +30,7 @@ class WebServer {
     wsl3SetupManager = null,
     updater = null,
     commenters = null,
+    reloadPlugin = null,
     logger,
   }) {
     this.pluginDir = pluginDir;
@@ -44,6 +45,8 @@ class WebServer {
     this.wsl3SetupManager = wsl3SetupManager;
     this.updater = updater;
     this.commenters = commenters;
+    this.reloadPlugin = reloadPlugin;
+    this.uiSeen = false; // 設定画面が開かれているか（起動してから一度でも接続があったか）
     this.logger = logger;
 
     this.server = null;
@@ -329,8 +332,20 @@ class WebServer {
       if (updateAction !== 'check' && this.wsl3SetupManager?.activeJobId) {
         return this._sendJson(res, 409, { error: 'セットアップの完了後にもう一度お試しください。' });
       }
+      if (updateAction !== 'check' && this.youtubeExtractor?.activeJobId) {
+        return this._sendJson(res, 409, { error: '声の登録が終わってから、もう一度お試しください。' });
+      }
       try {
-        return this._sendJson(res, 200, { update: await this.updater[updateAction]() });
+        const update = await this.updater[updateAction]();
+        const reloading = Boolean(updateAction !== 'check' && update.restartRequired && this.reloadPlugin);
+        if (reloading) {
+          // この応答を返し終えてから読み直す（このサーバー自身も止まるため）
+          res.once('close', () => setTimeout(() => {
+            this.reloadPlugin().catch((err) => this.logger.error(`読み直しに失敗しました: ${err.message}`));
+          }, 100));
+          res.setHeader('Connection', 'close');
+        }
+        return this._sendJson(res, 200, { update, reloading });
       } catch (err) {
         this.logger.error(`更新エラー: ${err.message}`);
         return this._sendJson(res, 400, { error: err.message });
@@ -364,6 +379,7 @@ class WebServer {
 
     // ステータス・ログ・プリセット
     if (req.method === 'GET' && pathname === '/api/status') {
+      if (req.headers['sec-fetch-mode']) this.uiSeen = true; // ブラウザからの接続だけに付く
       const cfg = this.configManager.get();
       const baseUrl = this.getBaseUrl();
       const hardware = this.hardwareDetector

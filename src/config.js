@@ -23,6 +23,8 @@ const DEFAULT_CONFIG = {
   ttsPort: 18088,
   autoStartServer: true,
   warmupOnStart: true,
+  openUiOnStart: false, // わんコメの起動時に設定画面を開く
+  firstGuideShown: false, // 声の未登録・未セットアップで、設定画面を自動で開いたか（1回だけ）
   checkUpdates: true, // 起動時に GitHub で新しい版を確認する（適用は設定画面のボタンで行う）
   latencyTargetMs: 1000,
   voice: '',
@@ -303,6 +305,8 @@ function normalizeConfig(raw) {
   merged.numSteps = Math.round(clampNumber(merged.numSteps, 0, 100, 0));
   merged.chunkingEnabled = Boolean(merged.chunkingEnabled);
   merged.checkUpdates = merged.checkUpdates !== false;
+  merged.openUiOnStart = Boolean(merged.openUiOnStart);
+  merged.firstGuideShown = Boolean(merged.firstGuideShown);
   merged.splitPlayback = merged.splitPlayback !== false;
   merged.maxTextLength = Math.round(clampNumber(merged.maxTextLength, 10, 500, 80));
   merged.maxQueueSize = Math.round(clampNumber(merged.maxQueueSize, 0, 500, 0));

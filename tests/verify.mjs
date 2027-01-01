@@ -9,6 +9,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const { sanitizeVoiceId, parseTimeToSeconds, RingLogger, findPwsh, removeStaleAudio, privateText } = require('../src/utils.js');
@@ -24,7 +25,8 @@ const {
 const { ServerManager } = require('../src/server-manager.js');
 const { TtsClient, splitForPlayback, preprocessText } = require('../src/tts-client.js');
 const { Wsl3SetupManager } = require('../src/wsl3-setup.js');
-const { Updater, disarmOldBackups, readZip, compareVersions, MANAGED_ENTRIES } = require('../src/updater.js');
+const { scheduleOpenUi } = require('../src/ui-opener.js');
+const { Updater, storedName, disarmOldBackups, readZip, compareVersions, MANAGED_ENTRIES } = require('../src/updater.js');
 const { AudioPlayer, prepareWav, autoSpeed } = require('../src/audio-player.js');
 const { normalizeVoiceRules, resolveVoiceOverrides, RecentCommenters } = require('../src/voice-rules.js');
 const { createSanitizer, buildDiagnosticsReport } = require('../src/diagnostics.js');
@@ -373,6 +375,7 @@ try {
           ttsHost: '127.0.0.1',
           ttsPort: mockTtsPort,
           autoStartServer: true,
+          firstGuideShown: true,
           warmupOnStart: false,
           // 稼働中の本物のコンテナを止めないよう、テスト専用の名前にする
           server: { wsl3ContainerName: 'onecom-irodori-verify' },
@@ -881,6 +884,113 @@ try {
     assert.equal((await offline.check()).available, false);
     fs.mkdirSync(path.join(dir, '.git'));
     await assert.rejects(up.apply(), /Git/);
+  });
+
+  await test('更新の反映: わんコメを再起動せずに読み直し、失敗したら前の版へ戻す', async () => {
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const dir = path.join(tmpDir, 'reload');
+    const staging = path.join(dir, 'runtime', 'update', 'staging');
+    // 9.0.1 を導入済み、9.0.0 を「1つ前の版」として用意する
+    for (const [base, version, rename] of [[dir, '9.0.0', (x) => x], [staging, '9.0.1', storedName]]) {
+      for (const entry of MANAGED_ENTRIES) {
+        fs.cpSync(path.join(root, entry), path.join(base, rename(entry)), { recursive: true });
+      }
+      const pkg = JSON.parse(fs.readFileSync(path.join(base, 'package.json'), 'utf8'));
+      fs.writeFileSync(path.join(base, 'package.json'), JSON.stringify({ ...pkg, version }));
+    }
+    new Updater({ pluginDir: dir, logger: new RingLogger(5) })._swap(staging);
+
+    // わんコメと同じ読み込み方: require した後、plugin.js の記憶だけを消す
+    const load = () => {
+      const file = fs.realpathSync(path.join(dir, 'plugin.js'));
+      const loaded = require(file);
+      delete require.cache[file];
+      return loaded;
+    };
+    const held = load();
+    const store = { store: { webPort: 18798, autoStartServer: false, checkUpdates: false, playbackTarget: 'browser', firstGuideShown: true }, get() { return this.store; }, set(v) { this.store = v; } };
+    const base = 'http://127.0.0.1:18798';
+    // 止めた版への接続を使い回さないよう、毎回新しく接続する
+    const call = (method, url) => new Promise((resolve, reject) => {
+      http.request(base + url, { method, agent: false }, async (res) => {
+        const chunks = [];
+        for await (const c of res) chunks.push(c);
+        resolve([res.statusCode, Buffer.concat(chunks).toString('utf8')]);
+      }).on('error', reject).end();
+    });
+    const rollback = () => call('POST', '/api/update/rollback');
+    const waitFor = async (version) => {
+      for (let i = 0; i < 100; i++) {
+        if (held.version === version) return;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.fail(`${version} に切り替わらない（${held.version}）`);
+    };
+    const listeners = process.listenerCount('exit');
+
+    try {
+      await held.init({ dir, store });
+      assert.equal(held.version, '9.0.1');
+      const [status, body] = await rollback();
+      assert.equal(status, 200, body);
+      assert.equal(JSON.parse(body).reloading, true);
+      await waitFor('9.0.0');
+      assert.equal((await held.request({ method: 'GET' })).response.version, '9.0.0', 'わんコメが持つオブジェクトから新しい版が応答する');
+      assert.equal(held.url, `${base}/`);
+      await rollback();
+      await waitFor('9.0.1');
+
+      // 壊れた版へ切り替えようとしたら、動いていた版に戻る
+      fs.writeFileSync(path.join(dir, 'runtime', 'update', 'rollback', 'src', 'tts-client.js'), '壊れた {');
+      await rollback();
+      let notice = '';
+      for (let i = 0; i < 100 && !notice; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const page = await call('GET', '/api/diagnostics').catch(() => null);
+        notice = page && page[1].includes('前の版に戻しました');
+      }
+      assert.ok(notice);
+      assert.equal(held.version, '9.0.1');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version, '9.0.1');
+      assert.equal(process.listenerCount('exit') - listeners, 1, '終了時の処理が重ならない');
+
+      // わんコメの「再読み込み」: 入れ替え後の src が使われる
+      await held.destroy();
+      fs.appendFileSync(path.join(dir, 'src', 'config.js'), '\nmodule.exports.DEFAULT_CONFIG.reloadMark = 1;\n');
+      assert.equal(load().defaultState.reloadMark, 1);
+
+      // 読み直しの途中で停止されたら、起動したままにしない
+      await held.init({ dir, store });
+      fs.rmSync(path.join(dir, 'runtime', 'update', 'rollback', 'src'), { recursive: true });
+      fs.cpSync(path.join(root, 'src'), path.join(dir, 'runtime', 'update', 'rollback', 'src'), { recursive: true });
+      await rollback();
+      await new Promise((r) => setTimeout(r, 110));
+      await held.destroy();
+      await new Promise((r) => setTimeout(r, 1500));
+      await assert.rejects(call('GET', '/api/config'));
+    } finally {
+      await held.destroy();
+    }
+  });
+
+  await test('起動時に設定画面を開く: 設定・初回だけの案内・開いている場合', async () => {
+    const run = async ({ config = {}, voices = [{}], state = 'ready', uiSeen = false }) => {
+      const cm = new ConfigManager({ pluginDir: path.join(tmpDir, crypto.randomUUID()), initialData: config });
+      const opened = [];
+      scheduleOpenUi({
+        configManager: cm, ttsClient: { listVoices: () => voices }, serverManager: { state },
+        webServer: { uiSeen, getBaseUrl: () => 'http://127.0.0.1:1' }, logger: new RingLogger(5),
+        open: (url) => opened.push(url), waitMs: 0,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      return [opened.length, cm.get().firstGuideShown];
+    };
+    assert.deepEqual(await run({}), [0, false], '初期設定では開かない');
+    assert.deepEqual(await run({ config: { openUiOnStart: true } }), [1, false]);
+    assert.deepEqual(await run({ config: { openUiOnStart: true }, uiSeen: true }), [0, false], '開いていれば開かない');
+    assert.deepEqual(await run({ voices: [] }), [1, true], '声が未登録なら1回だけ開く');
+    assert.deepEqual(await run({ voices: [], config: { firstGuideShown: true } }), [0, true]);
+    assert.deepEqual(await run({ state: 'not_installed' }), [1, true]);
   });
 
   await test('起動時の片付け: 残った一時音声だけを消す', () => {

@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn, execFileSync } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 const { EventEmitter } = require('events');
 const { ensureDir, safeUnlink, privateText } = require('./utils');
 const { ruleVoices } = require('./voice-rules');
@@ -623,6 +623,17 @@ class ServerManager extends EventEmitter {
     }
   }
 
+  async _stopWsl3Container(containerName) {
+    const wslcPath = resolveWslcPath();
+    if (!wslcPath || !containerName) return;
+    const run = (args, timeout) => new Promise((resolve) => {
+      // 既に停止済みの場合は失敗するが、そのまま次へ進む
+      execFile(wslcPath, args, { windowsHide: true, timeout }, () => resolve());
+    });
+    await run(['stop', '-t', '5', containerName], 10000);
+    await run(['remove', '-f', containerName], 8000);
+  }
+
   _stopWsl3ContainerSync(containerName) {
     const wslcPath = resolveWslcPath();
     if (!wslcPath || !containerName) return;
@@ -1007,7 +1018,9 @@ class ServerManager extends EventEmitter {
     const targetPid = this.pid || (this.process && this.process.pid);
     this._stoppingPromise = (async () => {
       if (containerName) {
-        this._stopWsl3ContainerSync(containerName);
+        // 停止には数秒かかるため、わんコメの画面を止めないよう待つ
+        await this._stopWsl3Container(containerName);
+        this.activeContainerName = '';
       }
       if (targetPid) {
         this._killProcessTreeSync(targetPid);

@@ -425,6 +425,7 @@ function applyConfigToForm(cfg) {
   $('cfg-auto-speed-max').value = cfg.autoSpeedMax;
   $('cfg-skip-url').checked = Boolean(cfg.skipEmptyOrUrlOnly);
   $('cfg-auto-start').checked = Boolean(cfg.autoStartServer);
+  $('cfg-open-ui').checked = Boolean(cfg.openUiOnStart);
   $('cfg-warmup').checked = cfg.warmupOnStart !== false;
   $('cfg-check-updates').checked = cfg.checkUpdates !== false;
   $('cfg-fallback').checked = Boolean(cfg.fallbackToOneComme);
@@ -513,10 +514,13 @@ function attachWsl3Polling(job) {
 }
 
 // 更新とメンテナンス
+let reloadingPlugin = false; // 更新後の読み直しを待っている間は、表示を書き換えない
+
 function renderUpdate(u) {
-  if (!u) return;
+  if (!u || reloadingPlugin) return;
   let text = `現在の版: ${u.current}`;
   if (u.restartRequired) text = `✅ ${u.installed} に入れ替えました。わんコメを再起動すると反映されます。`;
+  else if (u.notice) text += ` / ${u.notice}`;
   else if (u.available) text += ` / 新しい版 ${u.latest} があります`;
   else if (u.error) text += ` / ${u.error}`;
   else if (u.latest) text += '（最新です）';
@@ -531,11 +535,38 @@ function renderUpdate(u) {
   $('banner-update').classList.toggle('hidden', !u.available && !u.restartRequired);
 }
 
+/** プラグインの読み直しが終わるのを待ち、新しい版の画面を開き直す */
+async function waitForReload(version) {
+  reloadingPlugin = true;
+  const text = `${version} を読み込んでいます。このままお待ちください...`;
+  $('update-state').textContent = text;
+  $('banner-update-text').textContent = text;
+  $('banner-update').classList.remove('hidden');
+  $('btn-jump-update').classList.add('hidden');
+  $('btn-update-apply').classList.add('hidden');
+  $('btn-update-rollback').classList.add('hidden');
+  const deadline = Date.now() + 90000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const { update } = await apiJson('/api/status');
+      // 新しい版が起動したか、起動できずに前の版へ戻った
+      if (update && !update.restartRequired) { location.reload(); return; }
+    } catch {
+      // 読み直しの間は接続できない
+    }
+  }
+  reloadingPlugin = false;
+  $('update-state').textContent = '読み込みを確認できませんでした。わんコメを再起動してください。';
+  $('banner-update-text').textContent = $('update-state').textContent;
+}
+
 async function runUpdateAction(action, button, question) {
   if (question && !window.confirm(question)) return;
   button.disabled = true;
   try {
-    const { update } = await apiJson(`/api/update/${action}`, { method: 'POST' });
+    const { update, reloading } = await apiJson(`/api/update/${action}`, { method: 'POST' });
+    if (reloading) { await waitForReload(update.installed); return; }
     renderUpdate(update);
     showToast(update.restartRequired ? 'わんコメを再起動すると反映されます' : (update.error || (update.available ? `新しい版 ${update.latest} があります` : '最新版です')));
   } catch (err) {
@@ -558,8 +589,8 @@ async function runRebuild(target, question) {
 
 $('btn-jump-update').addEventListener('click', () => switchTab('logs'));
 $('btn-update-check').addEventListener('click', (e) => runUpdateAction('check', e.currentTarget));
-$('btn-update-apply').addEventListener('click', (e) => runUpdateAction('apply', e.currentTarget, 'プラグインを更新しますか？\n声・設定・導入済みの環境は残ります。反映にはわんコメの再起動が必要です。'));
-$('btn-update-rollback').addEventListener('click', (e) => runUpdateAction('rollback', e.currentTarget, '1つ前の版に戻しますか？\n反映にはわんコメの再起動が必要です。'));
+$('btn-update-apply').addEventListener('click', (e) => runUpdateAction('apply', e.currentTarget, 'プラグインを更新しますか？\n声・設定・導入済みの環境は残ります。音声合成サーバーを起動し直すため、1分ほど読み上げが止まり、待機中のコメントは取り消されます。'));
+$('btn-update-rollback').addEventListener('click', (e) => runUpdateAction('rollback', e.currentTarget, '1つ前の版に戻しますか？\n音声合成サーバーを起動し直すため、1分ほど読み上げが止まり、待機中のコメントは取り消されます。'));
 $('cfg-check-updates').addEventListener('change', async (e) => {
   await apiJson('/api/config', { method: 'POST', body: JSON.stringify({ checkUpdates: e.target.checked }) });
   showToast('設定を保存しました');
@@ -1012,6 +1043,7 @@ $('btn-save-integration').addEventListener('click', async () => {
       autoSpeedMax: Number($('cfg-auto-speed-max').value),
       skipEmptyOrUrlOnly: $('cfg-skip-url').checked,
       autoStartServer: $('cfg-auto-start').checked,
+      openUiOnStart: $('cfg-open-ui').checked,
       warmupOnStart: $('cfg-warmup').checked,
       fallbackToOneComme: $('cfg-fallback').checked,
       splitPlayback: $('cfg-split-playback').checked,

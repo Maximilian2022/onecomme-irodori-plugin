@@ -1,6 +1,18 @@
 'use strict';
 
+const http = require('http');
 const path = require('path');
+
+/** このプラグインのファイルを require の記憶から外す。次の require でディスク上の版が読まれる */
+function forgetModules() {
+  const own = [path.join(__dirname, 'src') + path.sep, path.join(__dirname, 'package.json'), __filename];
+  for (const file of Object.keys(require.cache)) {
+    if (own.some((p) => (p.endsWith(path.sep) ? file.startsWith(p) : file === p))) delete require.cache[file];
+  }
+}
+// わんコメの「再読み込み」は plugin.js だけを読み直すため、src 以下に古い版が残らないようにする
+forgetModules();
+
 const { RingLogger, removeStaleAudio } = require('./src/utils');
 const { DEFAULT_CONFIG, STYLE_PRESETS, ConfigManager } = require('./src/config');
 const { HardwareDetector } = require('./src/hardware-detector');
@@ -13,6 +25,7 @@ const { RecentCommenters, resolveVoiceOverrides } = require('./src/voice-rules')
 const { YoutubeExtractor } = require('./src/youtube-extractor');
 const { Updater, disarmOldBackups } = require('./src/updater');
 const { WebServer } = require('./src/web-server');
+const { scheduleOpenUi } = require('./src/ui-opener');
 const { version } = require('./package.json');
 
 // わんコメが退避側の plugin.js を読み込む前に片付ける（v1.1.1 以前からの更新直後のみ）
@@ -20,11 +33,13 @@ disarmOldBackups(__dirname);
 
 // ランタイムインスタンス保持
 let runtime = null;
-let exitHookRegistered = false;
+let removeExitHooks = null;
+// わんコメが保持しているオブジェクト。更新しても同じものを使い続け、中身だけを新しい版に差し替える
+let host = null;
+let stopRequested = false; // 読み直しの途中で、わんコメ側から停止された
 
 function registerExitHooks() {
-  if (exitHookRegistered) return;
-  exitHookRegistered = true;
+  if (removeExitHooks) return;
 
   const cleanupSync = () => {
     if (!runtime) return;
@@ -40,15 +55,106 @@ function registerExitHooks() {
     }
   };
 
+  const onSignal = () => {
+    cleanupSync();
+    process.exit(0);
+  };
   process.on('exit', cleanupSync);
-  process.on('SIGINT', () => {
-    cleanupSync();
-    process.exit(0);
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  removeExitHooks = () => {
+    process.off('exit', cleanupSync);
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    removeExitHooks = null;
+  };
+}
+
+/** 動作中の処理をすべて止める */
+async function shutdown() {
+  if (!runtime) return;
+  const current = runtime;
+  runtime = null;
+
+  current.logger.info('プラグインを終了し、関連プロセスを停止します...');
+  clearTimeout(current.openUiTimer);
+  try {
+    current.audioPlayer.destroy();
+  } catch {
+    // 無視
+  }
+  try {
+    await current.webServer.stop();
+  } catch {
+    // 無視
+  }
+  try {
+    current.serverManager.stopSync();
+  } catch {
+    // 無視
+  }
+}
+
+/** 設定画面が応答するか。止めた版への接続を使い回さないよう、毎回新しく接続する（fetch は使い回す） */
+function checkUiResponds(baseUrl) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(new URL('/api/config', baseUrl), { agent: false, timeout: 5000 }, (res) => {
+      res.resume();
+      if (res.statusCode === 200) resolve();
+      else reject(new Error(`設定画面が応答しません (${res.statusCode})`));
+    });
+    req.on('timeout', () => req.destroy(new Error('設定画面が応答しません (時間切れ)')));
+    req.on('error', reject);
   });
-  process.on('SIGTERM', () => {
-    cleanupSync();
-    process.exit(0);
-  });
+}
+
+/** ディスク上の版を読み込んで起動する。設定画面が応答するところまで確かめる */
+async function startInstalledVersion(context) {
+  forgetModules();
+  const next = require(__filename);
+  delete require.cache[__filename];
+  try {
+    await next.init(context);
+    await checkUiResponds(next.url);
+  } catch (err) {
+    await next.destroy().catch(() => {});
+    throw err;
+  }
+  return next;
+}
+
+/**
+ * 更新で入れ替えたファイルを、わんコメを再起動せずに読み直す。
+ * 新しい版が起動できなければ、1つ前の版に戻して起動する
+ */
+async function reloadPlugin() {
+  if (!runtime) return;
+  const { context, updater, serverManager, logger } = runtime;
+  stopRequested = false;
+  // 同期での停止は、わんコメの画面を数秒止めてしまうため、先に非同期で止めておく
+  await serverManager.stop().catch(() => {});
+  await shutdown();
+  if (stopRequested) return;
+
+  const base = { ...context, host, reloaded: true };
+  let next;
+  try {
+    next = await startInstalledVersion(base);
+  } catch (err) {
+    const reason = `新しい版を起動できなかったため、前の版に戻しました: ${err.message}`;
+    logger.error(reason);
+    try {
+      await updater.rollback();
+      next = await startInstalledVersion({ ...base, notice: reason });
+    } catch (rollbackErr) {
+      logger.error(`前の版も起動できませんでした。わんコメを再起動してください: ${rollbackErr.message}`);
+      return;
+    }
+  }
+  for (const key of Object.keys(host)) if (!(key in next)) delete host[key];
+  Object.assign(host, next);
+  if (removeExitHooks) removeExitHooks();
+  if (stopRequested) await next.destroy();
 }
 
 /**
@@ -70,9 +176,8 @@ const plugin = {
    */
   async init(context = {}, initialData = null) {
     // 既に初期化済みなら一旦クリーンアップ
-    if (runtime) {
-      await plugin.destroy();
-    }
+    if (runtime) await shutdown();
+    host = context.host || host || plugin;
 
     const pluginDir = context.dir ? path.resolve(context.dir) : __dirname;
     const logger = new RingLogger(1000, '[onecom-irodori]');
@@ -118,6 +223,8 @@ const plugin = {
       logger,
     });
     const updater = new Updater({ pluginDir, logger });
+    updater.notice = context.notice || '';
+    if (context.notice) logger.error(context.notice);
     const commenters = new RecentCommenters();
     const webServer = new WebServer({
       pluginDir,
@@ -131,10 +238,13 @@ const plugin = {
       wsl3SetupManager,
       updater,
       commenters,
+      reloadPlugin,
       logger,
     });
 
     runtime = {
+      // 読み直しでは、わんコメから受け取った保存先などをそのまま新しい版へ渡す
+      context: { dir: pluginDir, filepath: context.filepath, store: context.store, log: context.log },
       pluginDir,
       logger,
       configManager,
@@ -158,6 +268,7 @@ const plugin = {
       plugin.url = uiUrl + '/';
     } catch (err) {
       logger.error(`設定UIサーバー起動失敗: ${err.message}`);
+      if (context.reloaded) throw err; // 更新直後なら、前の版へ戻す
     }
 
     // PC再生ワーカーを事前起動（初回コメントの300〜600ms遅延防止）
@@ -181,6 +292,10 @@ const plugin = {
       });
     }
 
+    if (webServer.server && !context.reloaded) {
+      runtime.openUiTimer = scheduleOpenUi({ configManager, ttsClient, serverManager, webServer, logger });
+    }
+
     logger.info(`プラグイン初期化完了 (dir=${pluginDir}, mode=${cfg.integrationMode}, device=${cfg.server.computeDevice})`);
   },
 
@@ -188,26 +303,8 @@ const plugin = {
    * プラグイン無効化時 / わんコメ終了時に呼ばれる
    */
   async destroy() {
-    if (!runtime) return;
-    const current = runtime;
-    runtime = null;
-
-    current.logger.info('プラグインを終了し、関連プロセスを停止します...');
-    try {
-      current.audioPlayer.destroy();
-    } catch {
-      // 無視
-    }
-    try {
-      await current.webServer.stop();
-    } catch {
-      // 無視
-    }
-    try {
-      current.serverManager.stopSync();
-    } catch {
-      // 無視
-    }
+    stopRequested = true;
+    await shutdown();
   },
 
   /**

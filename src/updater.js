@@ -127,6 +127,7 @@ class Updater {
     this.latest = null;
     this.checkedAt = null;
     this.error = '';
+    this.notice = ''; // 更新に失敗して前の版へ戻したときの説明
     this.busy = false;
   }
 
@@ -152,6 +153,7 @@ class Updater {
       previous: this._readVersion(this.previousDir),
       checkedAt: this.checkedAt,
       error: this.error,
+      notice: this.notice,
       busy: this.busy,
     };
   }
@@ -198,7 +200,7 @@ class Updater {
     return this.getStatus();
   }
 
-  /** 最新版を取得・照合し、本体を入れ替える。反映はわんコメの再起動後 */
+  /** 最新版を取得・照合し、本体を入れ替える。読み直しは呼び出し側で行う */
   apply() {
     return this._exclusive(async () => {
       await this.check();
@@ -234,7 +236,7 @@ class Updater {
       if (this._readVersion(staging) !== latest.version) throw new Error('配布 ZIP の版がリリースと一致しません。');
 
       this._swap(staging);
-      this.logger.info(`プラグインを ${latest.version} に更新しました。わんコメを再起動すると反映されます。`);
+      this.logger.info(`プラグインを ${latest.version} に入れ替えました。`);
     });
   }
 
@@ -252,7 +254,7 @@ class Updater {
         if (!fs.existsSync(this.previousDir)) fs.renameSync(staging, this.previousDir);
         throw err;
       }
-      this.logger.info(`プラグインを ${version} に戻しました。わんコメを再起動すると反映されます。`);
+      this.logger.info(`プラグインを ${version} に入れ替えました。`);
     });
   }
 
@@ -290,4 +292,4 @@ class Updater {
   }
 }
 
-module.exports = { Updater, disarmOldBackups, readZip, compareVersions, MANAGED_ENTRIES };
+module.exports = { Updater, storedName, disarmOldBackups, readZip, compareVersions, MANAGED_ENTRIES };
