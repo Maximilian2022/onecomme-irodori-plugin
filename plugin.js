@@ -1,7 +1,7 @@
 'use strict';
 
 const path = require('path');
-const { RingLogger } = require('./src/utils');
+const { RingLogger, removeStaleAudio } = require('./src/utils');
 const { DEFAULT_CONFIG, ConfigManager } = require('./src/config');
 const { HardwareDetector } = require('./src/hardware-detector');
 const { SacDetector } = require('./src/sac-detector');
@@ -75,6 +75,8 @@ const plugin = {
 
     const pluginDir = context.dir ? path.resolve(context.dir) : __dirname;
     const logger = new RingLogger(200, '[onecom-irodori]');
+    const staleCount = removeStaleAudio(pluginDir);
+    if (staleCount > 0) logger.info(`前回の終了時に残った一時音声を ${staleCount} 件削除しました。`);
     const configManager = new ConfigManager({
       pluginDir,
       store: context.store || null,

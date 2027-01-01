@@ -10,7 +10,7 @@ import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { sanitizeVoiceId, parseTimeToSeconds, RingLogger, findPwsh } = require('../src/utils.js');
+const { sanitizeVoiceId, parseTimeToSeconds, RingLogger, findPwsh, removeStaleAudio } = require('../src/utils.js');
 const { DEFAULT_CONFIG, ConfigManager, requiresServerRestart } = require('../src/config.js');
 const { classifyGpu, parseSpeechDevicesOutput, selectVulkanDevice } = require('../src/hardware-detector.js');
 const {
@@ -684,6 +684,33 @@ try {
     assert.equal((await offline.check()).available, false);
     fs.mkdirSync(path.join(dir, '.git'));
     await assert.rejects(up.apply(), /Git/);
+  });
+
+  await test('起動時の片付け: 残った一時音声だけを消す', () => {
+    const dir = path.join(tmpDir, 'stale');
+    const temp = path.join(dir, 'temp');
+    const wav = () => `onecom-irodori-${crypto.randomUUID()}.wav`;
+    const [old, recent] = [wav(), wav()];
+    const files = {
+      [path.join(temp, old)]: true,
+      [path.join(temp, recent)]: false,
+      [path.join(temp, 'onecom-irodori-memo.wav')]: true,
+      [path.join(temp, 'other.wav')]: true,
+      [path.join(dir, 'runtime', 'voice-input', 'job', 'input.wav')]: true,
+      [path.join(dir, 'voices', 'me.wav')]: true,
+    };
+    const past = new Date(Date.now() - 3600 * 1000);
+    for (const [file, isOld] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'x');
+      if (isOld) fs.utimesSync(file, past, past);
+    }
+    fs.utimesSync(path.join(dir, 'runtime', 'voice-input', 'job'), past, past);
+    assert.equal(removeStaleAudio(dir, temp), 2);
+    assert.deepEqual(fs.readdirSync(temp).sort(), [recent, 'onecom-irodori-memo.wav', 'other.wav'].sort());
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'runtime', 'voice-input')), []);
+    assert.ok(fs.existsSync(path.join(dir, 'voices', 'me.wav')));
+    assert.equal(removeStaleAudio(path.join(dir, 'none'), path.join(dir, 'none')), 0);
   });
 
   await test('まっさらな PC: PowerShell 7 の検出と WSL 3 の導入', async () => {

@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const { execFile } = require('child_process');
 const path = require('path');
 
@@ -190,6 +191,37 @@ class RingLogger {
   }
 }
 
+// 通常は使い終わるとすぐ消えるファイル。強制終了などで残ったものだけを起動時に片付ける
+const STALE_AUDIO_MS = 10 * 60 * 1000;
+const TEMP_AUDIO_PATTERN = /^(onecom-irodori-[0-9a-f-]{36}\.wav|onecom_irodori_yt_.+)$/;
+
+/**
+ * 前回の異常終了で残った、読み上げ音声と登録用の元音声を消す（使用中かもしれない新しいものは残す）
+ * @returns {number} 消した数
+ */
+function removeStaleAudio(pluginDir, tempDir = os.tmpdir()) {
+  let removed = 0;
+  for (const [dir, pattern] of [[tempDir, TEMP_AUDIO_PATTERN], [path.join(pluginDir, 'runtime', 'voice-input'), /./]]) {
+    let names = [];
+    try {
+      names = fs.readdirSync(dir).filter((name) => pattern.test(name));
+    } catch {
+      continue; // フォルダがまだ無い
+    }
+    for (const name of names) {
+      const target = path.join(dir, name);
+      try {
+        if (Date.now() - fs.lstatSync(target).mtimeMs < STALE_AUDIO_MS) continue;
+        fs.rmSync(target, { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        // 使用中なら次の起動で消す
+      }
+    }
+  }
+  return removed;
+}
+
 /**
  * PowerShell 7 の場所を探す。無ければ空文字
  * winget が入れる MSIX 版の pwsh.exe は existsSync では見えない（EACCES）ため、lstat で確かめる
@@ -248,6 +280,7 @@ module.exports = {
   safeUnlink,
   deepMerge,
   clampNumber,
+  removeStaleAudio,
   findPwsh,
   resolvePowerShellExe,
   RingLogger,
