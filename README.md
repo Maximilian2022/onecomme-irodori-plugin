@@ -85,7 +85,7 @@ Irodori-TTS-Server で合成した音声には、AI による音声と判別す�
 - [開発に参加する](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/CONTRIBUTING.md)：構成、テスト、リリースの手順
 - [使用しているソフトウェアとモデル](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/docs/THIRD_PARTY.md)
 
-不具合の報告や要望は、[Issues](https://github.com/Maximilian2022/onecomme-irodori-plugin/issues) へお寄せください。
+不具合の報告や要望は、[Issues](https://github.com/Maximilian2022/onecomme-irodori-plugin/issues) へお寄せください。脆弱性は、[セキュリティポリシー](https://github.com/Maximilian2022/onecomme-irodori-plugin/blob/main/SECURITY.md)の方法で、非公開でお知らせください。
 
 ## English summary
 

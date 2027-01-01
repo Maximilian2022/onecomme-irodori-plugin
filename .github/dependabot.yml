@@ -1,0 +1,15 @@
+# 依存関係の更新を確認する設定
+# npm の依存パッケージはないため、対象は GitHub Actions だけです。
+# docker/ の Python・PyTorch・Irodori-TTS は、組み合わせを実機で確かめてから手動で上げます。
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+      timezone: Asia/Tokyo
+    groups:
+      github-actions:
+        patterns: ['*']
+    commit-message:
+      prefix: chore

@@ -1,6 +1,6 @@
 # 開発に参加する
 
-不具合の報告、文書の修正、コードの改善を歓迎します。大きな変更は、先に [Issue](https://github.com/Maximilian2022/onecomme-irodori-plugin/issues) でご相談ください。
+不具合の報告、文書の修正、コードの改善を歓迎します。大きな変更は、先に [Issue](https://github.com/Maximilian2022/onecomme-irodori-plugin/issues) でご相談ください。参加にあたっては、[行動規範](CODE_OF_CONDUCT.md)をお守りください。脆弱性は、Issue ではなく[セキュリティポリシー](SECURITY.md)の方法でお知らせください。
 
 ## 準備
 
@@ -11,6 +11,8 @@ npm run check   # 構文の確認
 npm test        # 自動テスト（音声合成サーバーは模擬のものを使用）
 npm start       # わんコメを使わずに起動し、設定画面を確認
 ```
+
+プルリクエストを送ると、GitHub Actions でも構文の確認と自動テストが動きます。
 
 `npm start` は、実際に音声合成サーバーを起動します。わんコメが動いている場合は、先に終了してください。
 
