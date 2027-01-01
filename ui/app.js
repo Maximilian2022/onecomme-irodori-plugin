@@ -151,6 +151,10 @@ async function fetchStatus(populateForm = false) {
     $('active-route-text').textContent =
       `バックエンド: ${srv.activeBackend || '-'} / デバイス: ${(srv.effectiveDevice || '-').toUpperCase()} / キュー待機: ${(data.queue && data.queue.pending) || 0}件`;
 
+    const paused = Boolean(data.queue && data.queue.paused);
+    $('btn-queue-toggle').textContent = paused ? '▶ 再開' : '⏸ 一時停止';
+    $('btn-queue-toggle').classList.toggle('btn-primary', paused);
+
     updateBootProgress(srv);
 
     // 警告バナー（SACブロック / SAC ON案内 / 未セットアップ / フォールバック）
@@ -208,6 +212,9 @@ async function fetchStatus(populateForm = false) {
     if (data.urls) {
       $('url-player').textContent = data.urls.player;
       $('url-openai').textContent = data.urls.openaiBase;
+      $('url-queue-toggle').textContent = data.urls.queueToggle;
+      $('url-queue-skip').textContent = data.urls.queueSkip;
+      $('url-queue-clear').textContent = data.urls.queueClear;
     }
 
     if (populateForm) {
@@ -215,6 +222,8 @@ async function fetchStatus(populateForm = false) {
       renderStylePresets();
       populateModelSelects(data.presets || {});
       applyConfigToForm(data.config);
+      editedRules = structuredClone(data.config.voiceRules);
+      renderVoiceRules();
     }
   } catch {
     $('server-status-badge').textContent = '切断';
@@ -411,6 +420,9 @@ function applyConfigToForm(cfg) {
   $('cfg-max-text-length').value = cfg.maxTextLength;
   $('cfg-max-queue-size').value = cfg.maxQueueSize;
   $('cfg-latency-target').value = cfg.latencyTargetMs || 1000;
+  $('cfg-auto-speed').checked = cfg.autoSpeed !== false;
+  $('cfg-auto-speed-start').value = cfg.autoSpeedStart;
+  $('cfg-auto-speed-max').value = cfg.autoSpeedMax;
   $('cfg-skip-url').checked = Boolean(cfg.skipEmptyOrUrlOnly);
   $('cfg-auto-start').checked = Boolean(cfg.autoStartServer);
   $('cfg-warmup').checked = cfg.warmupOnStart !== false;
@@ -606,6 +618,8 @@ async function fetchVoices() {
   const data = await apiJson('/api/voices');
   const list = $('voice-list');
   const voices = data.voices || [];
+  voiceIds = voices.map((v) => v.id);
+  renderVoiceRules();
   if (voices.length === 0) {
     list.innerHTML = '<div class="muted small">まだ声が登録されていません。下の「自分の声を登録する」から追加してください（未登録でもデフォルト声で動作します）。</div>';
     return;
@@ -894,6 +908,95 @@ $('btn-save-voice').addEventListener('click', async () => {
   showToast('声の設定を保存しました！');
 });
 
+// 声の使い分け
+const RULE_KINDS = [
+  ['gift', 'ギフト・スーパーチャット'],
+  ['owner', '配信者'],
+  ['moderator', 'モデレーター'],
+  ['member', 'メンバー・サブスクライバー'],
+];
+const SERVICE_NAMES = { youtube: 'YouTube', twitch: 'Twitch', niconama: 'ニコニコ生放送', twicas: 'ツイキャス', tiktok: 'TikTok' };
+const personLabel = (u) => `${u.name}（${SERVICE_NAMES[u.service] || u.service || '配信サイト不明'}）`;
+
+let voiceIds = [];
+let recentCommenters = [];
+let editedRules = null; // 保存前の編集内容。画面の定期更新で消えないよう、設定とは別に持つ
+
+function ruleRowHtml(label, rule, attrs, removable) {
+  const option = (value, text, selected) => `<option value="${escapeHtml(value)}"${selected ? ' selected' : ''}>${escapeHtml(text)}</option>`;
+  const ids = rule.voice && !voiceIds.includes(rule.voice) ? [...voiceIds, rule.voice] : voiceIds;
+  const voices = ids.map((id) => option(id, voiceIds.includes(id) ? id : `${id}（見つかりません）`, id === rule.voice)).join('');
+  const styles = stylePresets.filter((p) => p.id !== 'custom').map((p) => option(p.id, p.label, p.id === rule.style)).join('');
+  return `<div class="rule-row" ${attrs}>
+    <span>${escapeHtml(label)}</span>
+    <select data-field="voice" aria-label="${escapeHtml(label)}の声">${option('', '通常と同じ声', !rule.voice)}${voices}</select>
+    <select data-field="style" aria-label="${escapeHtml(label)}の話し方">${option('', '通常と同じ話し方', !rule.style)}${styles}</select>
+    ${removable ? '<button class="btn btn-sm" data-remove>削除</button>' : '<span></span>'}
+  </div>`;
+}
+
+function renderVoiceRules() {
+  if (!editedRules) return;
+  $('voice-rule-users').innerHTML = editedRules.users.map((u, i) => ruleRowHtml(personLabel(u), u, `data-user="${i}"`, true)).join('');
+  $('voice-rule-kinds').innerHTML = RULE_KINDS.map(([kind, label]) => ruleRowHtml(label, editedRules[kind], `data-kind="${kind}"`, false)).join('');
+}
+
+function renderCommenterSelect() {
+  const select = $('rule-user-select');
+  const added = new Set((editedRules?.users || []).map((u) => `${u.service}\n${u.userId}`));
+  const previous = select.value;
+  const choices = recentCommenters.filter((u) => !added.has(`${u.service}\n${u.userId}`));
+  select.innerHTML = choices.length
+    ? choices.map((u) => `<option value="${escapeHtml(JSON.stringify(u))}">${escapeHtml(personLabel(u))}</option>`).join('')
+    : '<option value="">コメントした人が、ここに表示されます</option>';
+  if (choices.some((u) => JSON.stringify(u) === previous)) select.value = previous;
+  $('btn-rule-add').disabled = choices.length === 0;
+}
+
+async function refreshCommenters() {
+  const select = $('rule-user-select');
+  if (!$('tab-voice').classList.contains('active') || document.activeElement === select) return;
+  try {
+    recentCommenters = (await apiJson('/api/commenters')).commenters || [];
+    renderCommenterSelect();
+  } catch {
+    // 次の更新で取り直す
+  }
+}
+setInterval(refreshCommenters, 5000);
+
+function onRuleChange(e) {
+  const row = e.target.closest('.rule-row');
+  if (!row || !e.target.dataset.field) return;
+  const rule = row.dataset.kind ? editedRules[row.dataset.kind] : editedRules.users[Number(row.dataset.user)];
+  rule[e.target.dataset.field] = e.target.value;
+}
+$('voice-rule-users').addEventListener('change', onRuleChange);
+$('voice-rule-kinds').addEventListener('change', onRuleChange);
+$('voice-rule-users').addEventListener('click', (e) => {
+  if (e.target.dataset.remove === undefined) return;
+  editedRules.users.splice(Number(e.target.closest('.rule-row').dataset.user), 1);
+  renderVoiceRules();
+  renderCommenterSelect();
+});
+$('btn-rule-add').addEventListener('click', () => {
+  const value = $('rule-user-select').value;
+  if (!value || !editedRules) return;
+  editedRules.users.push({ ...JSON.parse(value), voice: '', style: '' });
+  renderVoiceRules();
+  renderCommenterSelect();
+});
+$('btn-save-rules').addEventListener('click', async () => {
+  try {
+    const { config } = await apiJson('/api/config', { method: 'POST', body: JSON.stringify({ voiceRules: editedRules }) });
+    editedRules = config.voiceRules;
+    renderVoiceRules();
+    showToast('声の使い分けを保存しました');
+  } catch (err) {
+    showToast(`保存できませんでした: ${err.message}`);
+  }
+});
+
 $('btn-save-integration').addEventListener('click', async () => {
   await apiJson('/api/config', {
     method: 'POST',
@@ -904,6 +1007,9 @@ $('btn-save-integration').addEventListener('click', async () => {
       maxTextLength: Number($('cfg-max-text-length').value),
       maxQueueSize: Number($('cfg-max-queue-size').value),
       latencyTargetMs: Number($('cfg-latency-target').value),
+      autoSpeed: $('cfg-auto-speed').checked,
+      autoSpeedStart: Number($('cfg-auto-speed-start').value),
+      autoSpeedMax: Number($('cfg-auto-speed-max').value),
       skipEmptyOrUrlOnly: $('cfg-skip-url').checked,
       autoStartServer: $('cfg-auto-start').checked,
       warmupOnStart: $('cfg-warmup').checked,
@@ -1009,6 +1115,15 @@ $('btn-server-restart').addEventListener('click', async () => {
   showToast('サーバーを再起動しています...');
   fetchStatus(false);
 });
+$('btn-queue-toggle').addEventListener('click', async () => {
+  const { queue } = await apiJson('/api/queue/toggle', { method: 'POST' });
+  showToast(queue.paused ? '一時停止しました。届いたコメントは、再開後に読み上げます' : '読み上げを再開しました');
+  fetchStatus(false);
+});
+$('btn-queue-skip').addEventListener('click', async () => {
+  const { skipped } = await apiJson('/api/queue/skip', { method: 'POST' });
+  showToast(skipped ? '1件スキップしました' : '読み上げ中のコメントはありません');
+});
 $('btn-queue-clear').addEventListener('click', async () => {
   await apiJson('/api/queue/clear', { method: 'POST' });
   showToast('再生を停止し、キューをクリアしました');
@@ -1094,6 +1209,8 @@ $('btn-copy-logs').addEventListener('click', async () => {
   await fetchStatus(true);
   await fetchVoices();
   await fetchLogs();
+  renderCommenterSelect();
+  refreshCommenters();
   setInterval(() => fetchStatus(false), 3000);
   setInterval(fetchLogs, 2500);
 })();

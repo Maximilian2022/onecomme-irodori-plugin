@@ -6,6 +6,8 @@ const path = require('path');
 const { URL } = require('url');
 const { STYLE_PRESETS, MODEL_PRESETS, CODEC_PRESETS, SPEECH_MODEL_PRESETS, resolveWsl3Image } = require('./config');
 const { sanitizeVoiceId } = require('./utils');
+const { ruleVoices } = require('./voice-rules');
+const { version: PLUGIN_VERSION } = require('../package.json');
 
 const MAX_JSON_BODY = 20 * 1024 * 1024;
 const MAX_BINARY_BODY = 100 * 1024 * 1024;
@@ -26,6 +28,7 @@ class WebServer {
     sacDetector = null,
     wsl3SetupManager = null,
     updater = null,
+    commenters = null,
     logger,
   }) {
     this.pluginDir = pluginDir;
@@ -39,6 +42,7 @@ class WebServer {
     this.sacDetector = sacDetector;
     this.wsl3SetupManager = wsl3SetupManager;
     this.updater = updater;
+    this.commenters = commenters;
     this.logger = logger;
 
     this.server = null;
@@ -168,6 +172,8 @@ class WebServer {
     if (pathname.startsWith('/v1/')) return true;
     const origin = req.headers.origin;
     if (origin) return LOCAL_ORIGIN.test(origin);
+    // 読み上げの操作は Stream Deck などから GET でも呼べるため、他サイトの画像や埋め込みからの GET も断る
+    if (pathname.startsWith('/api/queue/')) return req.headers['sec-fetch-site'] !== 'cross-site';
     return req.method === 'GET' || req.headers['sec-fetch-site'] !== 'cross-site';
   }
 
@@ -384,6 +390,9 @@ class WebServer {
           ui: `${baseUrl}/`,
           player: `${baseUrl}/player.html`,
           openaiBase: `${baseUrl}/v1`,
+          queueToggle: `${baseUrl}/api/queue/toggle`,
+          queueSkip: `${baseUrl}/api/queue/skip`,
+          queueClear: `${baseUrl}/api/queue/clear`,
         },
       });
     }
@@ -399,9 +408,10 @@ class WebServer {
     }
     if (req.method === 'POST' && pathname === '/api/config') {
       const body = await this._readJson(req);
-      const prevVoice = this.configManager.get().voice;
+      const prev = this.configManager.get();
       const { config, needsRestart } = this.configManager.update(body);
-      if (config.voice !== prevVoice && this.serverManager.activeBackend !== 'speech-cpp') {
+      const voicesChanged = config.voice !== prev.voice || String(ruleVoices(config.voiceRules)) !== String(ruleVoices(prev.voiceRules));
+      if (voicesChanged && this.serverManager.activeBackend !== 'speech-cpp') {
         this.serverManager.warmupVoice();
       }
       this.logger.info(`設定を保存しました（サーバー再起動必要=${needsRestart}）`);
@@ -600,10 +610,24 @@ class WebServer {
       return;
     }
 
-    // キュークリア・再生停止
-    if (req.method === 'POST' && pathname === '/api/queue/clear') {
-      this.audioPlayer.clearQueue();
-      return this._sendJson(res, 200, { cleared: true, queue: this.audioPlayer.getQueueInfo() });
+    // 読み上げの操作（Stream Deck などの外部ツールからは GET でも呼べる）
+    if (['GET', 'POST'].includes(req.method) && pathname.startsWith('/api/queue/')) {
+      const player = this.audioPlayer;
+      const result = {
+        clear: () => { player.clearQueue(); return { cleared: true }; },
+        skip: () => ({ skipped: player.skip() }),
+        pause: () => player.pause(),
+        resume: () => player.resume(),
+        toggle: () => (player.paused ? player.resume() : player.pause()),
+      };
+      const action = pathname.slice('/api/queue/'.length);
+      if (!Object.hasOwn(result, action)) return this._sendJson(res, 404, { error: '未対応の操作です。' });
+      return this._sendJson(res, 200, { ...result[action](), queue: player.getQueueInfo() });
+    }
+
+    // 最近コメントした人（声の使い分けの設定で選ぶ）
+    if (req.method === 'GET' && pathname === '/api/commenters') {
+      return this._sendJson(res, 200, { commenters: this.commenters ? this.commenters.list() : [] });
     }
 
     // OBSブラウザソース用 SSE
@@ -613,7 +637,7 @@ class WebServer {
         'Cache-Control': 'no-cache, no-transform',
         Connection: 'keep-alive',
       });
-      res.write(`event: ready\ndata: ${JSON.stringify({ connected: true })}\n\n`);
+      res.write(`event: ready\ndata: ${JSON.stringify({ connected: true, version: PLUGIN_VERSION })}\n\n`);
       this.audioPlayer.addSseClient(res);
       return;
     }

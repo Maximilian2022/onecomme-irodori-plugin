@@ -1,11 +1,11 @@
 {
   "name": "onecom-irodori",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "description": "わんコメに届いた配信コメントを、登録した声で読み上げる Irodori-TTS プラグイン",
   "main": "plugin.js",
   "scripts": {
     "start": "node plugin.js --standalone",
-    "check": "node --check plugin.js src/utils.js src/config.js src/hardware-detector.js src/sac-detector.js src/wsl3-setup.js src/server-manager.js src/tts-client.js src/audio-player.js src/youtube-extractor.js src/updater.js src/web-server.js ui/app.js",
+    "check": "node --check plugin.js src/utils.js src/config.js src/voice-rules.js src/hardware-detector.js src/sac-detector.js src/wsl3-setup.js src/server-manager.js src/tts-client.js src/audio-player.js src/youtube-extractor.js src/updater.js src/web-server.js ui/app.js",
     "test": "node tests/verify.mjs"
   },
   "keywords": [

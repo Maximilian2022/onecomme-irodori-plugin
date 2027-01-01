@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { deepMerge, clampNumber, ensureDir } = require('./utils');
+const { normalizeVoiceRules } = require('./voice-rules');
 
 // デフォルト設定（ゲーム＋OBS配信中前提の低負荷・1秒以内レスポンス構成）
 const DEFAULT_CHECKPOINT = 'Aratako/Irodori-TTS-v5-Small-MF';
@@ -37,6 +38,10 @@ const DEFAULT_CONFIG = {
   splitPlayback: true, // iGPU / CPU では句読点で区切り、できた区切りから順に再生する
   maxTextLength: 80,
   maxQueueSize: 0, // 0 = 無制限（全コメントを読み上げる）
+  autoSpeed: true, // 待ちが増えたら話速を上げ、減ったら戻す
+  autoSpeedStart: 3, // 待機数がこの数に達したら上げ始める
+  autoSpeedMax: 1.3, // 自動で上げる話速の上限（1.5 を超えると文末が欠けやすい）
+  voiceRules: normalizeVoiceRules(null), // コメントの種類や人ごとの声と話し方
   skipEmptyOrUrlOnly: true,
   server: {
     backend: 'auto', // 'auto' | 'wsl3' | 'irodori-server' | 'speech-cpp'
@@ -301,6 +306,10 @@ function normalizeConfig(raw) {
   merged.splitPlayback = merged.splitPlayback !== false;
   merged.maxTextLength = Math.round(clampNumber(merged.maxTextLength, 10, 500, 80));
   merged.maxQueueSize = Math.round(clampNumber(merged.maxQueueSize, 0, 500, 0));
+  merged.autoSpeed = merged.autoSpeed !== false;
+  merged.autoSpeedStart = Math.round(clampNumber(merged.autoSpeedStart, 1, 100, 3));
+  merged.autoSpeedMax = Number(clampNumber(merged.autoSpeedMax, 1.0, 1.5, 1.3).toFixed(2));
+  merged.voiceRules = normalizeVoiceRules(merged.voiceRules);
   merged.skipEmptyOrUrlOnly = Boolean(merged.skipEmptyOrUrlOnly);
 
   const s = merged.server || {};

@@ -2,13 +2,14 @@
 
 const path = require('path');
 const { RingLogger, removeStaleAudio } = require('./src/utils');
-const { DEFAULT_CONFIG, ConfigManager } = require('./src/config');
+const { DEFAULT_CONFIG, STYLE_PRESETS, ConfigManager } = require('./src/config');
 const { HardwareDetector } = require('./src/hardware-detector');
 const { SacDetector } = require('./src/sac-detector');
 const { Wsl3SetupManager } = require('./src/wsl3-setup');
 const { ServerManager } = require('./src/server-manager');
 const { TtsClient } = require('./src/tts-client');
 const { AudioPlayer } = require('./src/audio-player');
+const { RecentCommenters, resolveVoiceOverrides } = require('./src/voice-rules');
 const { YoutubeExtractor } = require('./src/youtube-extractor');
 const { Updater, disarmOldBackups } = require('./src/updater');
 const { WebServer } = require('./src/web-server');
@@ -117,6 +118,7 @@ const plugin = {
       logger,
     });
     const updater = new Updater({ pluginDir, logger });
+    const commenters = new RecentCommenters();
     const webServer = new WebServer({
       pluginDir,
       configManager,
@@ -128,6 +130,7 @@ const plugin = {
       sacDetector,
       wsl3SetupManager,
       updater,
+      commenters,
       logger,
     });
 
@@ -143,6 +146,7 @@ const plugin = {
       audioPlayer,
       youtubeExtractor,
       updater,
+      commenters,
       webServer,
     };
 
@@ -242,7 +246,9 @@ const plugin = {
     // 起動中に届いた分もキューに積み、準備ができ次第読み上げる
     const { state } = runtime.serverManager;
     if (state === 'ready' || (state === 'starting' && !cfg.fallbackToOneComme)) {
-      runtime.audioPlayer.enqueue(speechText);
+      runtime.commenters.add(comment);
+      const voices = runtime.ttsClient.listVoices();
+      runtime.audioPlayer.enqueue(speechText, resolveVoiceOverrides(comment, cfg, voices, STYLE_PRESETS));
       return false;
     }
 

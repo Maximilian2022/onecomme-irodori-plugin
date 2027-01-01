@@ -5,6 +5,7 @@ const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const { EventEmitter } = require('events');
 const { ensureDir, safeUnlink } = require('./utils');
+const { ruleVoices } = require('./voice-rules');
 const { selectVulkanDevice } = require('./hardware-detector');
 const { detectSacBlockError, detectSacExitCode, resolveWslcPath } = require('./sac-detector');
 const { isFixedStepModel, isPddCheckpoint, resolveModelSetup, resolveWsl3Image, WSL3_BGM_MODEL_DIR } = require('./config');
@@ -15,6 +16,9 @@ const BOOT_IDLE_LIMIT_MS = 5 * 60 * 1000;
 const DOWNLOAD_IDLE_LIMIT_MS = 30 * 60 * 1000;
 
 const VOICE_AUDIO_EXTS = new Set(['.flac', '.mp3', '.m4a', '.ogg', '.opus', '.aac', '.webm']);
+
+// 起動時に先に読み込む声の上限（人ごとの声が多いときに、起動直後のコメントを待たせないため）
+const MAX_PREPARED_VOICES = 10;
 
 /**
  * Irodori-TTS 推論バックエンド（WSL 3 / Irodori-TTS-Server / speech.cpp）の
@@ -699,10 +703,27 @@ class ServerManager extends EventEmitter {
       this.lastLogLine = `準備完了（ウォームアップ ${this.warmupMs}ms）`;
       this.logger.info(`ウォームアップ完了 (${this.warmupMs}ms) — 本番コメントを高速読み上げできます。`);
       this.emit('status', this.getStatus());
+      await this._prepareRuleVoices(cfg);
     } catch (err) {
       this.bootPhase = 'ready';
       this.logger.warn(`ウォームアップをスキップしました: ${err.message}`);
       this.emit('status', this.getStatus());
+    }
+  }
+
+  /**
+   * 使い分けで選ばれている声を先に読み込ませる（初めて使う声は、最初の1回だけ時間がかかるため）
+   */
+  async _prepareRuleVoices(cfg) {
+    const registered = new Set(this.ttsClient.listVoices().map((v) => v.id));
+    const voices = ruleVoices(cfg.voiceRules).filter((id) => registered.has(id) && id !== cfg.voice);
+    for (const voice of voices.slice(0, MAX_PREPARED_VOICES)) {
+      if (this.state !== 'ready') return;
+      try {
+        await this.ttsClient.synthesize('あ', cfg, { skipPreprocess: true, voice }, this.activeBackend, this.getBaseUrl(cfg));
+      } catch (err) {
+        this.logger.warn(`声「${voice}」を準備できませんでした: ${err.message}`);
+      }
     }
   }
 

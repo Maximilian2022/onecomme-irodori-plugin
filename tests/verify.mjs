@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 
@@ -24,15 +25,16 @@ const { ServerManager } = require('../src/server-manager.js');
 const { TtsClient, splitForPlayback, preprocessText } = require('../src/tts-client.js');
 const { Wsl3SetupManager } = require('../src/wsl3-setup.js');
 const { Updater, disarmOldBackups, readZip, compareVersions, MANAGED_ENTRIES } = require('../src/updater.js');
-const { AudioPlayer, prepareWav } = require('../src/audio-player.js');
+const { AudioPlayer, prepareWav, autoSpeed } = require('../src/audio-player.js');
+const { normalizeVoiceRules, resolveVoiceOverrides, RecentCommenters } = require('../src/voice-rules.js');
 const { YoutubeExtractor, isValidYoutubeUrl } = require('../src/youtube-extractor.js');
 const { WebServer } = require('../src/web-server.js');
 const plugin = require('../plugin.js');
 
-function makeDummyWav() {
-  const buf = Buffer.alloc(44 + 32);
+function makeDummyWav(dataBytes = 32) {
+  const buf = Buffer.alloc(44 + dataBytes);
   buf.write('RIFF', 0);
-  buf.writeUInt32LE(36 + 32, 4);
+  buf.writeUInt32LE(36 + dataBytes, 4);
   buf.write('WAVE', 8);
   buf.write('fmt ', 12);
   buf.writeUInt32LE(16, 16);
@@ -43,7 +45,7 @@ function makeDummyWav() {
   buf.writeUInt16LE(2, 32);
   buf.writeUInt16LE(16, 34);
   buf.write('data', 36);
-  buf.writeUInt32LE(32, 40);
+  buf.writeUInt32LE(dataBytes, 40);
   return buf;
 }
 
@@ -395,6 +397,14 @@ try {
       await new Promise((r) => setTimeout(r, 400));
       assert.ok(receivedSpeechRequests.some((r) => r && r.input === 'こんにちは'));
 
+      const giftRules = { voiceRules: { gift: { style: 'excited' } } };
+      await fetch(`${reqInfo.response.uiUrl}api/config`, { method: 'POST', body: JSON.stringify(giftRules) });
+      await plugin.filterSpeech('ギフトです', null, {}, { service: 'youtube', data: { userId: 'g1', name: '贈り主', hasGift: true } });
+      await new Promise((r) => setTimeout(r, 400));
+      assert.ok(receivedSpeechRequests.some((r) => r && r.input === '[excited, energetic]ギフトです'));
+      const recent = await (await fetch(`${reqInfo.response.uiUrl}api/commenters`)).json();
+      assert.deepEqual(recent.commenters, [{ service: 'youtube', userId: 'g1', name: '贈り主' }]);
+
       await fetch(`${reqInfo.response.uiUrl}api/config`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -578,6 +588,147 @@ try {
     } finally {
       ap.destroy();
     }
+  });
+
+  await test('audio-player: 一時停止・スキップ・混雑時の話速', async () => {
+    const cm = new ConfigManager({ pluginDir: path.join(tmpDir, 'queue'), initialData: { playbackTarget: 'pc' } });
+    const spoken = []; // 合成した文と話速
+    const ttsClient = {
+      async synthesize(text, cfg, o) {
+        spoken.push([text, o.speed]);
+        return { buffer: Buffer.from(text), synthMs: 1 };
+      },
+    };
+    const server = { state: 'ready', activeBackend: 'wsl3', effectiveDevice: 'dgpu', getBaseUrl: () => '' };
+    const ap = new AudioPlayer({ pluginDir: tmpDir, configManager: cm, ttsClient, serverManager: server, logger: new RingLogger(50) });
+    const played = [];
+    let finish = null; // 再生中の音声を終わらせる
+    ap._playOnPc = (buf) => new Promise((resolve) => { played.push(buf.toString()); finish = resolve; });
+    ap._sendWorkerCommand = (c) => { if (c.action === 'stop' && finish) finish(); };
+    const wait = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+
+    ['一', '二', '三', '四'].forEach((x) => ap.enqueue(x));
+    await wait();
+    assert.deepStrictEqual(played, ['一']);
+    ap.pause();
+    await wait();
+    ap.enqueue('五');
+    assert.strictEqual(ap.getQueueInfo().paused, true);
+    assert.deepStrictEqual(played, ['一'], '一時停止中は次へ進まない');
+    ap.resume();
+    await wait();
+    assert.deepStrictEqual(played, ['一', '一'], '中断したコメントを始めから読み直す');
+    assert.strictEqual(ap.skip(), true);
+    await wait();
+    assert.deepStrictEqual(played, ['一', '一', '二'], '1件だけ飛ばす');
+
+    // 一時停止中のスキップは、中断したコメントを飛ばす
+    ap.pause();
+    await wait();
+    ap.skip();
+    ap.resume();
+    await wait(150);
+    assert.strictEqual(played.at(-1), '三');
+    ap.pause();
+    ap.clearQueue();
+    ap.resume();
+    await wait(150);
+    assert.strictEqual(played.at(-1), '三', 'クリアしたコメントは再開しても読まない');
+    assert.strictEqual(ap.skip(), false);
+
+    // 区切り再生では、同じコメントの続きも飛ばす
+    server.effectiveDevice = 'igpu';
+    ap.enqueue('初見です、いつもアーカイブで見てます！よろしくお願いします。');
+    ap.enqueue('次');
+    await wait(150);
+    ap.skip();
+    await wait(150);
+    assert.strictEqual(played.at(-1), '次');
+    ap.clearQueue();
+    await wait();
+
+    // 話速: 待ちが増えると上がり、上限で止まり、途中では変わらない
+    const cfg = { speed: 1, autoSpeed: true, autoSpeedStart: 3, autoSpeedMax: 1.3 };
+    assert.deepStrictEqual([0, 2, 3, 4, 30].map((n) => autoSpeed(n, cfg)), [1, 1, 1.1, 1.15, 1.3]);
+    assert.strictEqual(autoSpeed(30, { ...cfg, autoSpeed: false }), 1);
+    assert.strictEqual(autoSpeed(30, { ...cfg, speed: 1.2 }), 1.3, '上限は倍率ではなく実際の話速');
+    assert.strictEqual(autoSpeed(30, { ...cfg, speed: 1.6 }), 1.6);
+    server.effectiveDevice = 'dgpu';
+    spoken.length = 0;
+    for (let i = 0; i < 6; i++) ap.enqueue(`混雑${i}`);
+    for (let i = 0; i < 6; i++) { await wait(); finish(); }
+    await wait();
+    assert.strictEqual(spoken[0][1], 1, '待ちがなければ通常の話速');
+    assert.ok(spoken[1][1] > 1.1 && spoken[1][1] <= 1.3);
+    assert.strictEqual(spoken[5][1], 1, '待ちが減れば元に戻る');
+    ap.destroy();
+  });
+
+  await test('OBS 再生: 再生の終わりまで待ち、止めた後も次を再生できる', async () => {
+    const cm = new ConfigManager({ pluginDir: path.join(tmpDir, 'obs'), initialData: { playbackTarget: 'browser' } });
+    const wav = makeDummyWav(48000); // 1秒
+    const ap = new AudioPlayer({
+      pluginDir: tmpDir, configManager: cm, logger: new RingLogger(50),
+      ttsClient: { async synthesize() { return { buffer: wav, synthMs: 1 }; } },
+      serverManager: { state: 'ready', activeBackend: 'wsl3', effectiveDevice: 'dgpu', getBaseUrl: () => '' },
+    });
+    const events = [];
+    ap.addSseClient({ write: (s) => events.push(s.match(/event: (\w+)/)[1]), on() {}, end() {} });
+    ap.enqueue('一');
+    ap.enqueue('二');
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepStrictEqual(events, ['audio'], '1件目の再生中は2件目を送らない');
+    ap.skip();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepStrictEqual(events, ['audio', 'clear', 'audio']);
+    ap.destroy();
+
+    // 再生ページ: 止めても ended は届かないが、次の音声へ進む
+    const code = fs.readFileSync(new URL('../ui/player.html', import.meta.url), 'utf8').match(/<script>([\s\S]*)<\/script>/)[1];
+    const handlers = {};
+    let plays = 0;
+    vm.runInNewContext(code, {
+      URLSearchParams, atob, Blob, Uint8Array, Math, Number, JSON, Promise,
+      location: { search: '' },
+      document: { getElementById: () => ({}) },
+      Audio: class { play() { plays += 1; return Promise.resolve(); } pause() {} },
+      EventSource: class { addEventListener(name, fn) { handlers[name] = fn; } },
+      URL: { createObjectURL: () => 'x', revokeObjectURL() {} },
+    });
+    const audio = { data: JSON.stringify({ text: 'a', audioBase64: 'AA==' }) };
+    handlers.audio(audio);
+    handlers.clear({});
+    await new Promise((r) => setTimeout(r, 10));
+    handlers.audio(audio);
+    assert.strictEqual(plays, 2);
+  });
+
+  await test('声の使い分け: 優先順位・削除した声・最近のコメント', () => {
+    const styles = [{ id: 'calm', inlineTag: '[calm]', styleCaption: '落ち着いた' }];
+    const voices = [{ id: 'A' }, { id: 'B' }];
+    const cfg = { voiceRules: normalizeVoiceRules({
+      gift: { voice: '', style: 'calm' },
+      member: { voice: 'A' },
+      owner: { voice: '消した声' },
+      users: [{ service: 'youtube', userId: 'u1', name: '常連', voice: 'B' }, { service: 'youtube', userId: 'u1' }, { userId: '' }],
+    }) };
+    assert.strictEqual(cfg.voiceRules.users.length, 1, '重複と空は除く');
+    const resolve = (data, service = 'youtube') => resolveVoiceOverrides({ service, data }, cfg, voices, styles);
+    assert.deepStrictEqual(resolve({ userId: 'x' }), {});
+    assert.deepStrictEqual(resolve({ userId: 'x', isMember: true }), { voice: 'A' });
+    assert.deepStrictEqual(resolve({ userId: 'x', subscriber: '1' }, 'twitch'), { voice: 'A' });
+    assert.deepStrictEqual(resolve({ userId: 'u1', isMember: true }), { voice: 'B' }, '人の指定を優先');
+    assert.deepStrictEqual(resolve({ userId: 'u1' }, 'twitch'), {}, '別サイトの同じIDには使わない');
+    assert.deepStrictEqual(resolve({ userId: 'u1', hasGift: true }), { voice: 'B', inlineTag: '[calm]', styleCaption: '落ち着いた' });
+    assert.deepStrictEqual(resolve({ userId: 'x', isOwner: true }), {}, '削除した声は通常の声に戻す');
+    assert.deepStrictEqual(resolveVoiceOverrides(undefined, cfg, voices, styles), {});
+
+    const recent = new RecentCommenters();
+    for (let i = 0; i < 60; i++) recent.add({ service: 'youtube', data: { userId: `id${i}`, name: `名前${i}` } });
+    recent.add({ service: 'youtube', data: { userId: 'id30', name: '改名' } });
+    recent.add({ service: 'niconama', data: { userId: 'x', isAnonymous: true } });
+    assert.strictEqual(recent.list().length, 50);
+    assert.strictEqual(recent.list()[0].name, '改名');
   });
 
   await test('updater: 確認・照合・入れ替え・復元（声と設定は残す）', async () => {
@@ -871,6 +1022,15 @@ try {
       http.get(`${base}/api/config`, { headers: { Host: 'evil.example' } }, (res) => { res.resume(); resolve(res.statusCode); });
     });
     assert.equal(rebound, 403);
+
+    // 読み上げの操作は GET でも呼べるが、他サイトからは断る
+    const control = (action, headers = {}) => fetch(`${base}/api/queue/${action}`, { headers });
+    assert.equal((await (await control('toggle')).json()).queue.paused, true);
+    assert.equal((await control('toggle', { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+    assert.equal(ap.paused, true);
+    assert.equal((await (await control('resume')).json()).queue.paused, false);
+    assert.equal((await (await control('skip')).json()).skipped, false);
+    assert.equal((await control('constructor')).status, 404);
 
     const sse = await fetch(`${base}/api/player/events`);
     sse.body.getReader().read().catch(() => {});

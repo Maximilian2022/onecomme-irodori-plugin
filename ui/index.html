@@ -23,6 +23,8 @@
         <button class="btn btn-sm btn-primary" id="btn-server-start">起動</button>
         <button class="btn btn-sm" id="btn-server-restart">再起動</button>
         <button class="btn btn-sm" id="btn-server-stop">停止</button>
+        <button class="btn btn-sm" id="btn-queue-toggle" title="途中の読み上げは、再開したときに始めから読み直します">⏸ 一時停止</button>
+        <button class="btn btn-sm" id="btn-queue-skip" title="いま読んでいるコメントだけを飛ばします">⏭ スキップ</button>
         <button class="btn btn-sm btn-danger" id="btn-queue-clear" title="待機中のコメントと再生を今すぐ止めます">⏹ キュー停止</button>
       </div>
     </header>
@@ -198,7 +200,25 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>4. テスト読み上げ</h2>
+            <h2>4. 声の使い分け</h2>
+            <span class="muted small">プラグイン完結モードで使えます</span>
+          </div>
+          <p class="muted small">コメントの種類や人ごとに、声と話し方を変えます。複数に当てはまるときは、上にあるものを優先します。</p>
+          <div class="rule-head muted small"><span>対象</span><span>声</span><span>話し方</span><span></span></div>
+          <div id="voice-rule-users"></div>
+          <div id="voice-rule-kinds"></div>
+          <div class="test-row rule-add">
+            <select id="rule-user-select"></select>
+            <button class="btn" id="btn-rule-add">＋ この人を追加</button>
+          </div>
+          <div class="actions-row">
+            <button class="btn btn-primary" id="btn-save-rules">使い分けを保存</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>5. テスト読み上げ</h2>
             <span class="muted small" id="test-latency-text"></span>
           </div>
           <div class="test-row">
@@ -288,6 +308,20 @@
               <input type="number" id="cfg-latency-target" min="200" max="10000" value="1000" />
             </label>
           </div>
+          <div class="grid-3">
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfg-auto-speed" checked />
+              <span>待ちが増えたら、話速を自動で上げる</span>
+            </label>
+            <label class="field">
+              <span>上げ始める待機数</span>
+              <input type="number" id="cfg-auto-speed-start" min="1" max="100" value="3" />
+            </label>
+            <label class="field">
+              <span>自動で上げる話速の上限（1.3以下を推奨）</span>
+              <input type="number" id="cfg-auto-speed-max" min="1" max="1.5" step="0.05" value="1.3" />
+            </label>
+          </div>
           <div class="checkbox-stack">
             <label class="checkbox-row">
               <input type="checkbox" id="cfg-skip-url" checked />
@@ -313,6 +347,16 @@
           <div class="actions-row">
             <button class="btn btn-primary" id="btn-save-integration">設定を保存</button>
           </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>外部ツールからの操作</h2>
+          </div>
+          <p class="muted small">Stream Deck などの、指定した URL へアクセスできるツールから、読み上げを操作できます。このPCからのアクセスだけを受け付けます。</p>
+          <div class="copy-row"><span class="muted small">一時停止 / 再開：</span><code id="url-queue-toggle"></code><button class="btn btn-sm" data-copy="url-queue-toggle">コピー</button></div>
+          <div class="copy-row"><span class="muted small">1件スキップ：</span><code id="url-queue-skip"></code><button class="btn btn-sm" data-copy="url-queue-skip">コピー</button></div>
+          <div class="copy-row"><span class="muted small">キュー停止：</span><code id="url-queue-clear"></code><button class="btn btn-sm" data-copy="url-queue-clear">コピー</button></div>
         </div>
       </section>
 

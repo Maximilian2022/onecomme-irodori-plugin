@@ -8,6 +8,9 @@ const { spawn } = require('child_process');
 const { safeUnlink, resolvePowerShellExe } = require('./utils');
 const { preprocessText, splitForPlayback } = require('./tts-client');
 
+// 待機が1件増えるごとの話速の上げ幅（急に変わって聞こえないよう、少しずつ上げる）
+const AUTO_SPEED_STEP = 0.05;
+
 // 音声の末尾が出力バッファに残っている間に止めないための余白
 const PLAYBACK_TAIL_MS = 120;
 
@@ -50,6 +53,16 @@ function prepareWav(wav, volume) {
 }
 
 /**
+ * 待機中のコメント数に応じた話速。開始の数に達するまでは通常の話速のまま。
+ * 通常の話速が上限より速いときは、それ以上は上げない
+ */
+function autoSpeed(waiting, cfg) {
+  if (!cfg.autoSpeed || waiting < cfg.autoSpeedStart) return cfg.speed;
+  const raised = cfg.speed + AUTO_SPEED_STEP * (waiting - cfg.autoSpeedStart + 2);
+  return Number(Math.max(cfg.speed, Math.min(cfg.autoSpeedMax, raised)).toFixed(2));
+}
+
+/**
  * 2段パイプライン（先読み並列合成＋常駐再生ワーカー＋OBSブラウザソースSSE配信）と
  * レイテンシ計測（1秒以内目標トラッキング）を管理するクラス
  */
@@ -85,6 +98,10 @@ class AudioPlayer {
     this._psWorker = null;
     this._psBuffer = '';
     this._playback = null; // 再生中の1件 { id, onStarted, finish }
+    this._browserWait = null; // OBS 側で再生が終わるのを待つ処理 { finish }
+    this._current = null; // 再生中のコメント（区切り再生では、その一部）
+    this._synthItem = null; // 合成中のコメント
+    this.paused = false;
     this._destroyed = false;
     this._generation = 0; // clearQueue のたびに増やし、合成中だった音声を破棄する
   }
@@ -113,6 +130,7 @@ class AudioPlayer {
       pendingSynth: this.pendingQueue.length,
       readyToPlay: this.readyQueue.length,
       processing: this.synthesizing || this.playing,
+      paused: this.paused,
       browserClients: this.sseClients.size,
     };
   }
@@ -196,7 +214,7 @@ class AudioPlayer {
       text: cleaned,
       overrides,
       enqueuedAt: Date.now(),
-      queued: this.synthesizing || this.playing || this.pendingQueue.length + this.readyQueue.length > 0,
+      queued: this.paused || this.synthesizing || this.playing || this.pendingQueue.length + this.readyQueue.length > 0,
     });
 
     this._kickSynth();
@@ -207,9 +225,57 @@ class AudioPlayer {
     this._generation += 1;
     this.pendingQueue = [];
     this.readyQueue = [];
+    if (this._current) this._current.replay = false;
+    this._stopPlayback();
+    this.logger.info('読み上げキューをクリアし、再生を停止しました。');
+  }
+
+  /** 再生中の音声だけを止める（待機中のコメントは残る） */
+  _stopPlayback() {
     this._sendWorkerCommand({ action: 'stop' });
     this._broadcastSse('clear', { at: Date.now() });
-    this.logger.info('読み上げキューをクリアし、再生を停止しました。');
+    if (this._browserWait) this._browserWait.finish();
+  }
+
+  /**
+   * 読み上げを一時停止する。途中だった音声は、再開したときに始めから読み直す
+   */
+  pause() {
+    if (this.paused) return;
+    this.paused = true;
+    if (this._current) {
+      this._current.replay = true;
+      this._stopPlayback();
+    }
+    this.logger.info('読み上げを一時停止しました。');
+  }
+
+  resume() {
+    if (!this.paused) return;
+    this.paused = false;
+    this.logger.info('読み上げを再開しました。');
+    this._kickPlay();
+    this._kickSynth();
+  }
+
+  /**
+   * いま読んでいるコメント（なければ次に読むコメント）を1件だけ飛ばす
+   * @returns {boolean} 飛ばすコメントがあったか
+   */
+  skip() {
+    // 一時停止で中断したコメントは readyQueue の先頭に戻っている
+    const target = this._current || this.readyQueue[0] || this._synthItem || this.pendingQueue[0];
+    if (!target) return false;
+    // 区切り再生では、同じコメントの続きも一緒に飛ばす（id は全ての区切りで共通）
+    this._skippedId = target.id;
+    this.pendingQueue = this.pendingQueue.filter((x) => x.id !== target.id);
+    this.readyQueue = this.readyQueue.filter((x) => x.id !== target.id);
+    if (this._current && this._current.id === target.id) {
+      this._current.replay = false;
+      this._stopPlayback();
+    }
+    this.logger.info(`1件スキップしました: ${target.text.slice(0, 20)}`);
+    return true;
   }
 
   /**
@@ -218,6 +284,11 @@ class AudioPlayer {
    */
   _takeNextPart(cfg) {
     const item = this.pendingQueue.shift();
+    // 話速は読み始めに一度だけ決め、1つのコメントの途中では変えない
+    if (item.overrides.speed === undefined) {
+      const waiting = new Set([...this.pendingQueue, ...this.readyQueue].map((x) => x.id)).size;
+      item.overrides = { ...item.overrides, speed: autoSpeed(waiting, cfg) };
+    }
     const device = this.serverManager ? this.serverManager.effectiveDevice : '';
     if (item.isPart || !cfg.splitPlayback || !['igpu', 'cpu'].includes(device)) return item;
 
@@ -245,7 +316,7 @@ class AudioPlayer {
       while (this.pendingQueue.length > 0 && !this._destroyed) {
         // 先読みは最大1件までに抑え、メモリ・GPU負荷を増やさない
         if (this.readyQueue.length >= 1) {
-          await new Promise((r) => setTimeout(r, 25));
+          await new Promise((r) => setTimeout(r, this.paused ? 100 : 25));
           continue;
         }
         // サーバー起動中に届いたコメントは捨てずに、準備ができ次第読み上げる
@@ -255,12 +326,14 @@ class AudioPlayer {
         }
         const cfg = this.configManager.get();
         const item = this._takeNextPart(cfg);
+        this._synthItem = item;
         const generation = this._generation;
+        const dropped = () => generation !== this._generation || this._destroyed || this._skippedId === item.id;
         const activeBackend = this.serverManager ? this.serverManager.activeBackend : 'irodori-server';
         const baseUrl = this.serverManager ? this.serverManager.getBaseUrl(cfg) : null;
         try {
           const result = await this.ttsClient.synthesize(item.text, cfg, item.overrides, activeBackend, baseUrl);
-          if (generation !== this._generation || this._destroyed) continue;
+          if (dropped()) continue;
           if (!result || !result.buffer || result.buffer.length === 0) continue;
 
           this.readyQueue.push({
@@ -275,9 +348,11 @@ class AudioPlayer {
           this._kickPlay();
         } catch (err) {
           this.logger.error(`音声合成エラー: ${err.message}`);
-          if (err.retryable && !item.retried && generation === this._generation) {
+          if (err.retryable && !item.retried && !dropped()) {
             this.pendingQueue.unshift({ ...item, retried: true });
           }
+        } finally {
+          this._synthItem = null;
         }
       }
     } finally {
@@ -289,16 +364,16 @@ class AudioPlayer {
    * 再生ステージ：readyQueue から順に取り出して再生する
    */
   async _kickPlay() {
-    if (this.playing || this._destroyed) return;
+    if (this.playing || this.paused || this._destroyed) return;
     this.playing = true;
     try {
-      while (this.readyQueue.length > 0 && !this._destroyed) {
+      while (this.readyQueue.length > 0 && !this.paused && !this._destroyed) {
         const item = this.readyQueue.shift();
+        this._current = item;
         // 実際に音が出始めた時点で応答時間を記録する
-        let recorded = false;
         const markStarted = () => {
-          if (recorded || item.continuation) return; // 応答時間は最初の区切りで評価する
-          recorded = true;
+          if (item.recorded || item.continuation) return; // 応答時間は最初の区切りで評価する
+          item.recorded = true;
           const totalMs = Date.now() - item.enqueuedAt;
           this.recordLatency({
             synthMs: item.synthMs,
@@ -319,6 +394,7 @@ class AudioPlayer {
             volume: item.volume,
           });
           if (item.playbackTarget === 'browser') markStarted();
+          tasks.push(this._waitForBrowser(item.buffer));
         }
         if (item.playbackTarget === 'pc' || item.playbackTarget === 'both') {
           tasks.push(this._playOnPc(item.buffer, item.volume, markStarted));
@@ -327,10 +403,41 @@ class AudioPlayer {
         if (tasks.length > 0) {
           await Promise.all(tasks);
         }
+        this._current = null;
+        if (item.replay && !this._destroyed) {
+          item.replay = false;
+          this.readyQueue.unshift(item);
+        }
       }
     } finally {
+      this._current = null;
       this.playing = false;
     }
+  }
+
+  /**
+   * OBS 側の再生が終わるころまで待つ。待機数をこちらで把握でき、
+   * 一時停止・スキップ・自動話速が PC 再生と同じように働く
+   */
+  _waitForBrowser(wavBuffer) {
+    if (this.sseClients.size === 0) return null;
+    let durationMs;
+    try {
+      ({ durationMs } = prepareWav(wavBuffer, 1));
+    } catch {
+      return null;
+    }
+    return new Promise((resolve) => {
+      const wait = {
+        finish: () => {
+          clearTimeout(timer);
+          if (this._browserWait === wait) this._browserWait = null;
+          resolve();
+        },
+      };
+      const timer = setTimeout(() => wait.finish(), durationMs + PLAYBACK_TAIL_MS);
+      this._browserWait = wait;
+    });
   }
 
   _broadcastSse(eventName, data) {
@@ -487,7 +594,8 @@ class AudioPlayer {
       this._psWorker = null;
     }
     if (this._playback) this._playback.finish();
+    if (this._browserWait) this._browserWait.finish();
   }
 }
 
-module.exports = { AudioPlayer, prepareWav };
+module.exports = { AudioPlayer, prepareWav, autoSpeed };

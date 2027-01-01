@@ -625,3 +625,18 @@ code {
 .sac-card {
   border-color: rgba(79, 140, 255, 0.45);
 }
+
+.rule-head, .rule-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr) 64px;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.rule-row > span { overflow: hidden; text-overflow: ellipsis; }
+.rule-add { margin-top: 10px; }
+.rule-add select { flex: 1; min-width: 240px; }
+@media (max-width: 720px) {
+  .rule-head { display: none; }
+  .rule-row { grid-template-columns: 1fr; margin-bottom: 14px; }
+}
